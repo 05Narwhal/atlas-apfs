@@ -516,13 +516,7 @@ impl TreeWriter {
 
     /// Bytes a node of these records takes in a block.
     fn size_of(&self, recs: &[Rec], root: bool) -> usize {
-        let body: usize = recs.iter().map(|r| self.rec_bytes(r)).sum();
-        let toc = if recs.is_empty() {
-            0
-        } else {
-            self.toc_len(recs.len())
-        };
-        NODE_HEADER_END + toc + body + if root { INFO_LEN } else { 0 }
+        node_size(self.cfg.layout, self.nonaligned(), recs, root)
     }
 
     fn fits(&self, recs: &[Rec], root: bool) -> bool {
@@ -891,91 +885,23 @@ impl TreeWriter {
     }
 
     fn encode(&self, n: &WNode, root: bool, xid: u64) -> Result<Vec<u8>> {
-        let bs = self.bs;
-        let fixed = matches!(self.cfg.layout, Layout::Fixed { .. });
-        let entry = self.entry_size();
-        let count = n.recs.len();
-        let toc_len = if count == 0 { 0 } else { self.toc_len(count) };
-        let val_end = bs - if root { INFO_LEN } else { 0 };
-        let key_start = NODE_HEADER_END + toc_len;
-        let mut block = vec![0u8; bs];
-        let (mut koff, mut voff) = (0usize, 0usize);
-        for (i, r) in n.recs.iter().enumerate() {
-            let at = NODE_HEADER_END + i * entry;
-            let klen = r.key.len();
-            let vlen = r.val.as_ref().map_or(0, Vec::len);
-            let kslot = self.slot(klen);
-            let vslot = self.slot(vlen);
-            let k_at = key_start + koff;
-            block[k_at..k_at + klen].copy_from_slice(&r.key);
-            let ghost = r.val.is_none();
-            if !ghost {
-                voff += vslot;
-                let v_at = val_end
-                    .checked_sub(voff)
-                    .filter(|&v| v >= k_at + kslot)
-                    .ok_or_else(|| corrupt(self.cfg.structure, n.paddr, "node overflow"))?;
-                if let Some(v) = &r.val {
-                    block[v_at..v_at + vlen].copy_from_slice(v);
-                }
-            }
-            let v_field = if ghost { GHOST } else { voff as u16 };
-            if fixed {
-                block[at..at + 2].copy_from_slice(&(koff as u16).to_le_bytes());
-                block[at + 2..at + 4].copy_from_slice(&v_field.to_le_bytes());
-            } else {
-                block[at..at + 2].copy_from_slice(&(koff as u16).to_le_bytes());
-                block[at + 2..at + 4].copy_from_slice(&(klen as u16).to_le_bytes());
-                block[at + 4..at + 6].copy_from_slice(&v_field.to_le_bytes());
-                block[at + 6..at + 8].copy_from_slice(&(vlen as u16).to_le_bytes());
-            }
-            koff += kslot;
-        }
-        if key_start + koff > val_end - voff {
-            return Err(corrupt(self.cfg.structure, n.paddr, "node overflow"));
-        }
-        let free_len = (val_end - voff) - (key_start + koff);
-        // Header: o_oid, o_xid, o_type, o_subtype.
-        block[8..16].copy_from_slice(&n.id.to_le_bytes());
-        block[16..24].copy_from_slice(&xid.to_le_bytes());
         let kind = if root { TYPE_BTREE } else { TYPE_BTREE_NODE };
-        block[24..28].copy_from_slice(&(u32::from(kind) | self.cfg.storage).to_le_bytes());
-        block[28..32].copy_from_slice(&u32::from(self.cfg.subtype).to_le_bytes());
-        let mut flags = 0u16;
-        if root {
-            flags |= BTNODE_ROOT;
-        }
-        if n.level == 0 {
-            flags |= BTNODE_LEAF;
-        }
-        if fixed {
-            flags |= BTNODE_FIXED;
-        }
-        block[32..34].copy_from_slice(&flags.to_le_bytes());
-        block[34..36].copy_from_slice(&n.level.to_le_bytes());
-        block[36..40].copy_from_slice(&(count as u32).to_le_bytes());
-        block[40..42].copy_from_slice(&0u16.to_le_bytes());
-        block[42..44].copy_from_slice(&(toc_len as u16).to_le_bytes());
-        block[44..46].copy_from_slice(&(koff as u16).to_le_bytes());
-        block[46..48].copy_from_slice(&(free_len as u16).to_le_bytes());
-        for at in [48usize, 52] {
-            block[at..at + 2].copy_from_slice(&NO_LIST.to_le_bytes());
-            block[at + 2..at + 4].copy_from_slice(&0u16.to_le_bytes());
-        }
-        if root {
-            let i = &self.info;
-            let f = bs - INFO_LEN;
-            block[f..f + 4].copy_from_slice(&i.flags.to_le_bytes());
-            block[f + 4..f + 8].copy_from_slice(&i.node_size.to_le_bytes());
-            block[f + 8..f + 12].copy_from_slice(&i.key_size.to_le_bytes());
-            block[f + 12..f + 16].copy_from_slice(&i.value_size.to_le_bytes());
-            block[f + 16..f + 20].copy_from_slice(&i.longest_key.to_le_bytes());
-            block[f + 20..f + 24].copy_from_slice(&i.longest_value.to_le_bytes());
-            block[f + 24..f + 32].copy_from_slice(&i.key_count.to_le_bytes());
-            block[f + 32..f + 40].copy_from_slice(&i.node_count.to_le_bytes());
-        }
-        object::seal(&mut block);
-        Ok(block)
+        encode_node(
+            &NodeShape {
+                bs: self.bs,
+                layout: self.cfg.layout,
+                nonaligned: self.nonaligned(),
+                level: n.level,
+                root_info: root.then_some(&self.info),
+                oid: n.id,
+                xid,
+                obj_type: u32::from(kind) | self.cfg.storage,
+                subtype: self.cfg.subtype,
+                paddr: n.paddr,
+                structure: self.cfg.structure,
+            },
+            &n.recs,
+        )
     }
 
     // ---- checking ------------------------------------------------------
@@ -1040,6 +966,139 @@ impl TreeWriter {
         }
         Ok(())
     }
+}
+
+/// Everything about one node that is not its records.
+pub(crate) struct NodeShape<'a> {
+    pub bs: usize,
+    pub layout: Layout,
+    pub nonaligned: bool,
+    pub level: u16,
+    /// The tree info, for a root.
+    pub root_info: Option<&'a TreeInfo>,
+    pub oid: u64,
+    pub xid: u64,
+    /// `o_type` with its storage flags.
+    pub obj_type: u32,
+    pub subtype: u16,
+    /// Where the node goes, for errors.
+    pub paddr: u64,
+    pub structure: &'static str,
+}
+
+/// Bytes a node with these records takes (table of contents, keys, values,
+/// header, and the tree info of a root).
+pub(crate) fn node_size(layout: Layout, nonaligned: bool, recs: &[Rec], root: bool) -> usize {
+    let slot = |n: usize| if nonaligned { n } else { n.next_multiple_of(8) };
+    let entry = match layout {
+        Layout::Fixed { .. } => 4,
+        Layout::Variable => 8,
+    };
+    let body: usize = recs
+        .iter()
+        .map(|r| slot(r.key.len()) + slot(r.val.as_ref().map_or(0, Vec::len)))
+        .sum();
+    let toc = if recs.is_empty() {
+        0
+    } else {
+        recs.len().next_multiple_of(TOC_STEP) * entry
+    };
+    NODE_HEADER_END + toc + body + if root { INFO_LEN } else { 0 }
+}
+
+/// Encodes one node: the records in order, compact, sealed.
+pub(crate) fn encode_node(shape: &NodeShape<'_>, recs: &[Rec]) -> Result<Vec<u8>> {
+    let bs = shape.bs;
+    let root = shape.root_info.is_some();
+    let slot = |n: usize| if shape.nonaligned { n } else { n.next_multiple_of(8) };
+    let fixed = matches!(shape.layout, Layout::Fixed { .. });
+    let entry = if fixed { 4 } else { 8 };
+    let count = recs.len();
+    let toc_len = if count == 0 {
+        0
+    } else {
+        count.next_multiple_of(TOC_STEP) * entry
+    };
+    let val_end = bs - if root { INFO_LEN } else { 0 };
+    let key_start = NODE_HEADER_END + toc_len;
+    let overflow = || corrupt(shape.structure, shape.paddr, "node overflow");
+    if key_start > val_end {
+        return Err(overflow());
+    }
+    let mut block = vec![0u8; bs];
+    let (mut koff, mut voff) = (0usize, 0usize);
+    for (i, r) in recs.iter().enumerate() {
+        let at = NODE_HEADER_END + i * entry;
+        let klen = r.key.len();
+        let vlen = r.val.as_ref().map_or(0, Vec::len);
+        let k_at = key_start + koff;
+        if k_at + klen > val_end {
+            return Err(overflow());
+        }
+        block[k_at..k_at + klen].copy_from_slice(&r.key);
+        let ghost = r.val.is_none();
+        if let Some(v) = &r.val {
+            voff += slot(vlen);
+            let v_at = val_end
+                .checked_sub(voff)
+                .filter(|&v| v >= k_at + slot(klen))
+                .ok_or_else(overflow)?;
+            block[v_at..v_at + vlen].copy_from_slice(v);
+        }
+        let v_field = if ghost { GHOST } else { voff as u16 };
+        if fixed {
+            block[at..at + 2].copy_from_slice(&(koff as u16).to_le_bytes());
+            block[at + 2..at + 4].copy_from_slice(&v_field.to_le_bytes());
+        } else {
+            block[at..at + 2].copy_from_slice(&(koff as u16).to_le_bytes());
+            block[at + 2..at + 4].copy_from_slice(&(klen as u16).to_le_bytes());
+            block[at + 4..at + 6].copy_from_slice(&v_field.to_le_bytes());
+            block[at + 6..at + 8].copy_from_slice(&(vlen as u16).to_le_bytes());
+        }
+        koff += slot(klen);
+    }
+    if key_start + koff > val_end - voff {
+        return Err(overflow());
+    }
+    let free_len = (val_end - voff) - (key_start + koff);
+    block[8..16].copy_from_slice(&shape.oid.to_le_bytes());
+    block[16..24].copy_from_slice(&shape.xid.to_le_bytes());
+    block[24..28].copy_from_slice(&shape.obj_type.to_le_bytes());
+    block[28..32].copy_from_slice(&u32::from(shape.subtype).to_le_bytes());
+    let mut flags = 0u16;
+    if root {
+        flags |= BTNODE_ROOT;
+    }
+    if shape.level == 0 {
+        flags |= BTNODE_LEAF;
+    }
+    if fixed {
+        flags |= BTNODE_FIXED;
+    }
+    block[32..34].copy_from_slice(&flags.to_le_bytes());
+    block[34..36].copy_from_slice(&shape.level.to_le_bytes());
+    block[36..40].copy_from_slice(&(count as u32).to_le_bytes());
+    block[40..42].copy_from_slice(&0u16.to_le_bytes());
+    block[42..44].copy_from_slice(&(toc_len as u16).to_le_bytes());
+    block[44..46].copy_from_slice(&(koff as u16).to_le_bytes());
+    block[46..48].copy_from_slice(&(free_len as u16).to_le_bytes());
+    for at in [48usize, 52] {
+        block[at..at + 2].copy_from_slice(&NO_LIST.to_le_bytes());
+        block[at + 2..at + 4].copy_from_slice(&0u16.to_le_bytes());
+    }
+    if let Some(i) = shape.root_info {
+        let f = bs - INFO_LEN;
+        block[f..f + 4].copy_from_slice(&i.flags.to_le_bytes());
+        block[f + 4..f + 8].copy_from_slice(&i.node_size.to_le_bytes());
+        block[f + 8..f + 12].copy_from_slice(&i.key_size.to_le_bytes());
+        block[f + 12..f + 16].copy_from_slice(&i.value_size.to_le_bytes());
+        block[f + 16..f + 20].copy_from_slice(&i.longest_key.to_le_bytes());
+        block[f + 20..f + 24].copy_from_slice(&i.longest_value.to_le_bytes());
+        block[f + 24..f + 32].copy_from_slice(&i.key_count.to_le_bytes());
+        block[f + 32..f + 40].copy_from_slice(&i.node_count.to_le_bytes());
+    }
+    object::seal(&mut block);
+    Ok(block)
 }
 
 #[cfg(test)]
