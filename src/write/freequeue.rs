@@ -149,6 +149,11 @@ fn merged(entries: &[FreeEntry]) -> Vec<FreeEntry> {
     out
 }
 
+/// Keys a tree of `entries` has: the runs left after merging.
+pub(crate) fn key_count(entries: &[FreeEntry]) -> u64 {
+    merged(entries).len() as u64
+}
+
 /// What [`build`] says of the tree it made.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Built {

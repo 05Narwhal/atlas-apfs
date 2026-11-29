@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::freequeue::{self, EphObject};
 use crate::bytes::{le_u16, le_u32, le_u64};
 use crate::container::Blocks;
 use crate::object::{self, OBJ_PHYSICAL, TYPE_SPACEMAN, TYPE_SPACEMAN_CAB, TYPE_SPACEMAN_CIB};
@@ -117,6 +118,9 @@ pub(crate) struct CommitPlan {
     pub writes: Vec<BlockWrite>,
     /// The new space manager object, sealed, for the checkpoint data ring.
     pub spaceman: Vec<u8>,
+    /// The free queue trees' nodes, ephemeral objects for the checkpoint
+    /// data ring: each queue's root keeps its object id.
+    pub queues: Vec<EphObject>,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +237,17 @@ impl SpacemanWriter {
     /// Parses the space manager object `raw` (read from its checkpoint slot)
     /// and checks it against the bitmaps and chunk-info blocks on `blocks`.
     pub fn load(raw: Vec<u8>, blocks: &Blocks) -> Result<Self> {
+        Self::load_with(raw, blocks, None)
+    }
+
+    /// As [`Self::load`], reading the free queue trees through `fetch`, which
+    /// gives the block of an ephemeral object (the checkpoint map's answer).
+    /// Without it a container whose queues hold entries is `Unsupported`.
+    pub fn load_with(
+        raw: Vec<u8>,
+        blocks: &Blocks,
+        fetch: Option<&dyn Fn(u64) -> Option<Vec<u8>>>,
+    ) -> Result<Self> {
         let bs = blocks.block_size as usize;
         if bs < 4096 || !bs.is_power_of_two() || raw.len() < bs || !raw.len().is_multiple_of(bs) {
             return Err(SpaceError::Damaged("space manager size"));
@@ -446,12 +461,57 @@ impl SpacemanWriter {
         if last != ip_tail {
             return Err(SpaceError::Damaged("pool ring tail"));
         }
-        // The queue trees are read by the B-tree reader and written by the
-        // B-tree writer (A2); until then a container with queued frees is refused.
+        // The free queues: ip (index 0) and main (index 1).
+        let mut ip_queue = Vec::new();
+        let mut main_queue = BTreeMap::new();
         for i in 0..2 {
-            if block_field(&raw, SM_FQ + i * FQ_LEN)? != 0 {
-                return Err(SpaceError::Unsupported("a free queue that holds entries"));
+            let at = SM_FQ + i * FQ_LEN;
+            let count = block_field(&raw, at)?;
+            let tree = block_field(&raw, at + 8)?;
+            let limit = u64::from(le_u16(&raw, at + 24).ok_or(SpaceError::Damaged("free queue"))?);
+            if count == 0 && tree == 0 {
+                continue;
             }
+            let Some(fetch) = fetch else {
+                if count != 0 {
+                    return Err(SpaceError::Unsupported("a free queue that holds entries"));
+                }
+                continue;
+            };
+            if tree == 0 {
+                return Err(SpaceError::Damaged("free queue without a tree"));
+            }
+            let entries = freequeue::read(bs, tree, limit, fetch)
+                .map_err(|_| SpaceError::Damaged("free queue tree"))?;
+            for e in entries {
+                let end = e.paddr.checked_add(e.count);
+                if i == 0 {
+                    // Pool blocks, each its own entry.
+                    if e.paddr < ip_base || end.is_none_or(|x| x > ip_base + ip_count) {
+                        return Err(SpaceError::Damaged("pool queue entry outside the pool"));
+                    }
+                    for p in e.paddr..e.paddr + e.count {
+                        ip_queue.push(FreeEntry { xid: e.xid, paddr: p, count: 1 });
+                    }
+                } else {
+                    if end.is_none_or(|x| x > block_count) {
+                        return Err(SpaceError::Damaged("queue entry outside the container"));
+                    }
+                    main_queue.insert(e.paddr, e);
+                }
+            }
+        }
+        // No two queued runs overlap.
+        let mut prev_end = 0u64;
+        for e in main_queue.values() {
+            if e.paddr < prev_end {
+                return Err(SpaceError::Damaged("queued runs overlap"));
+            }
+            prev_end = e.paddr + e.count;
+        }
+        let mut seen = BTreeSet::new();
+        if !ip_queue.iter().all(|e| seen.insert(e.paddr)) {
+            return Err(SpaceError::Damaged("pool queued twice"));
         }
         Ok(Self {
             raw,
@@ -476,13 +536,13 @@ impl SpacemanWriter {
             ip_head,
             ip_tail,
             ip_next,
-            main_queue: BTreeMap::new(),
+            main_queue,
             reserved: vec![
                 (0, 1),
                 (ip_bm_base, ip_bm_base + ip_slots as u64),
                 (ip_base, ip_base + ip_count),
             ],
-            ip_queue: Vec::new(),
+            ip_queue,
             xid: hdr.xid,
             hint: 0,
             tx_alloc: Vec::new(),
@@ -936,16 +996,17 @@ impl SpacemanWriter {
         // here are unmerged runs, what the tree holds once it is (`sfq_count`
         // as Apple counts it is unmeasured).
         let ip = (
-            self.ip_queue.len(),
+            freequeue::key_count(&self.ip_queue),
             self.ip_queue.iter().map(|e| e.xid).min(),
         );
+        let main_runs: Vec<FreeEntry> = self.main_queue.values().copied().collect();
         let main = (
-            self.main_queue.len(),
-            self.main_queue.values().map(|e| e.xid).min(),
+            freequeue::key_count(&main_runs),
+            main_runs.iter().map(|e| e.xid).min(),
         );
         for (i, (n, oldest)) in [ip, main].into_iter().enumerate() {
             let at = SM_FQ + i * FQ_LEN;
-            put64(&mut r, at, n as u64);
+            put64(&mut r, at, n);
             put64(&mut r, at + 16, oldest.unwrap_or(0));
         }
         r[SM_IP_FREE_HEAD..SM_IP_FREE_HEAD + 2].copy_from_slice(&self.ip_head.to_le_bytes());
@@ -970,6 +1031,16 @@ impl SpacemanWriter {
     /// slot go to new homes in the internal pool; the old homes are queued.
     /// Returns the blocks and the new space manager object.
     pub fn commit(&mut self, xid: u64) -> Result<CommitPlan> {
+        self.commit_with(xid, &mut || None)
+    }
+
+    /// As [`Self::commit`]; `new_oid` gives ephemeral object ids for a free
+    /// queue tree that needs more than its root node.
+    pub fn commit_with(
+        &mut self,
+        xid: u64,
+        new_oid: &mut dyn FnMut() -> Option<u64>,
+    ) -> Result<CommitPlan> {
         let dirty: Vec<usize> = (0..self.chunks.len())
             .filter(|&i| self.chunks[i].dirty)
             .collect();
@@ -985,6 +1056,10 @@ impl SpacemanWriter {
         if need > self.pool_free() || self.ip_head == RING_END {
             return Err(no_space(need, self.pool_free(), "internal pool full"));
         }
+        // The queue trees must hold what this commit queues (every block it
+        // moves is queued once, plus the pool's bitmap slot is not a block
+        // of the pool): a dry run with the worst case, before anything moves.
+        self.check_queues_fit(xid, need as usize, new_oid)?;
         self.xid = xid;
         let mut writes = Vec::new();
         let mut dirty_cibs: BTreeSet<usize> = BTreeSet::new();
@@ -1056,10 +1131,77 @@ impl SpacemanWriter {
         }
         self.tx_alloc.clear();
         self.tx_ip.clear();
+        let queues = self.queue_objects(xid, new_oid)?;
         Ok(CommitPlan {
             writes,
             spaceman: self.emit(Some(xid)),
+            queues,
         })
+    }
+
+    /// `(root oid, sfq_tree_node_limit)` of free queue `i` (0 pool, 1 main).
+    fn queue_tree(&self, i: usize) -> (u64, u64) {
+        let at = SM_FQ + i * FQ_LEN;
+        (
+            le_u64(&self.raw, at + 8).unwrap_or(0),
+            u64::from(le_u16(&self.raw, at + 24).unwrap_or(0)),
+        )
+    }
+
+    fn check_queues_fit(
+        &self,
+        xid: u64,
+        extra_ip: usize,
+        new_oid: &mut dyn FnMut() -> Option<u64>,
+    ) -> Result<()> {
+        let main: Vec<FreeEntry> = self.main_queue.values().copied().collect();
+        // Worst case for the pool: every block moved is queued, none merges.
+        let mut ip = self.ip_queue.clone();
+        let top = ip.iter().map(|e| e.paddr).max().unwrap_or(0) + 4;
+        ip.extend((0..extra_ip as u64).map(|k| FreeEntry {
+            xid,
+            paddr: top + k * 2,
+            count: 1,
+        }));
+        for (i, entries) in [(0usize, &ip), (1, &main)] {
+            let (root, limit) = self.queue_tree(i);
+            if root == 0 {
+                if entries.is_empty() {
+                    continue;
+                }
+                return Err(SpaceError::Unsupported("a free queue without a tree"));
+            }
+            // Dry run: the ids it takes are not kept, so use made-up ones
+            // unless the caller has none to give at all.
+            let any = new_oid().is_some();
+            let mut fake = 1u64 << 62;
+            let mut ids = || {
+                any.then(|| {
+                    fake += 1;
+                    fake
+                })
+            };
+            freequeue::build(self.bs, root, xid, entries, limit, &mut ids)?;
+        }
+        Ok(())
+    }
+
+    fn queue_objects(
+        &self,
+        xid: u64,
+        new_oid: &mut dyn FnMut() -> Option<u64>,
+    ) -> Result<Vec<EphObject>> {
+        let main: Vec<FreeEntry> = self.main_queue.values().copied().collect();
+        let mut out = Vec::new();
+        for (i, entries) in [(0usize, &self.ip_queue), (1, &main)] {
+            let (root, limit) = self.queue_tree(i);
+            if root == 0 {
+                continue;
+            }
+            let built = freequeue::build(self.bs, root, xid, entries, limit, new_oid)?;
+            out.extend(built.objects);
+        }
+        Ok(out)
     }
 }
 

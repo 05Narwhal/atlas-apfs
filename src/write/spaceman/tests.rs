@@ -5,7 +5,7 @@
 //! the layout `mkapfs` makes (measured in A1: `y3-apfs-write.md`, "Changes
 //! during build"); the `#[ignore]` test reads real `mkapfs` images.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use super::*;
@@ -110,6 +110,11 @@ fn build(total: u64, ip_count: u64, cab: bool) -> (Arc<Sparse>, Vec<u8>) {
     put32(&mut raw, SM_IP_BITMAP_OFFSET, 344);
     put32(&mut raw, SM_IP_FREE_NEXT_OFFSET, 352);
     put64(&mut raw, 336, 1);
+    // Free queue trees: ids and node limits (the pool queue is one node).
+    for (i, limit) in [1u16, 8].into_iter().enumerate() {
+        put64(&mut raw, SM_FQ + i * FQ_LEN + 8, 7000 + i as u64);
+        raw[SM_FQ + i * FQ_LEN + 24..SM_FQ + i * FQ_LEN + 26].copy_from_slice(&limit.to_le_bytes());
+    }
     for i in 0..16usize {
         let next = if i == 0 || i == 15 {
             RING_END
@@ -713,4 +718,97 @@ fn real_mkapfs_commit_for_apfsck() {
         }
         f.sync_all().unwrap();
     }
+}
+
+/// Every (transaction, block) a queue holds, as a set.
+fn queued_blocks(sm: &SpacemanWriter) -> (BTreeSet<(u64, u64)>, BTreeSet<(u64, u64)>) {
+    let (main, ip) = sm.queued();
+    let expand = |v: Vec<FreeEntry>| {
+        v.iter()
+            .flat_map(|e| (e.paddr..e.paddr + e.count).map(move |p| (e.xid, p)))
+            .collect::<BTreeSet<_>>()
+    };
+    (expand(main), expand(ip))
+}
+
+#[test]
+fn the_queues_survive_every_commit_through_their_trees() {
+    let (img, raw) = build(16384, 6, false);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    let mut prev: Vec<Extent> = Vec::new();
+    let mut seen_main = false;
+    let mut seen_ip = false;
+    for x in 2..=80u64 {
+        sm.begin(x);
+        sm.release(&b, x.saturating_sub(2)).unwrap();
+        let mut got = Vec::new();
+        for k in 0..5u64 {
+            got.extend(sm.alloc(&b, 3 + k, 8).unwrap());
+        }
+        // Free half of what the last transaction took, in pieces.
+        for e in prev.iter().filter(|e| e.paddr % 2 == 0) {
+            sm.free(&b, e.paddr, e.count).unwrap();
+        }
+        let plan = sm.commit_with(x, &mut || None).unwrap_or_else(|e| panic!("tx {x}: {e:?}"));
+        img.apply(&plan);
+        let objects: HashMap<u64, Vec<u8>> =
+            plan.queues.iter().map(|o| (o.oid, o.data.clone())).collect();
+        let again = SpacemanWriter::load_with(plan.spaceman.clone(), &b, Some(&|o| objects.get(&o).cloned()))
+            .unwrap_or_else(|e| panic!("tx {x}: {e:?}"));
+        assert_eq!(queued_blocks(&again), queued_blocks(&sm), "tx {x}");
+        let (m, i) = queued_blocks(&sm);
+        seen_main |= !m.is_empty();
+        seen_ip |= !i.is_empty();
+        // The reloaded manager keeps going exactly as the live one would.
+        assert_eq!(again.free_count(), sm.free_count());
+        prev = got;
+    }
+    assert!(seen_main && seen_ip, "the run must have queued both kinds");
+}
+
+#[test]
+fn a_hostile_queue_is_refused_not_trusted() {
+    let (img, raw) = build(16384, 6, false);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    sm.begin(2);
+    let e = sm.alloc(&b, 8, 8).unwrap()[0];
+    let first = sm.commit(2).unwrap();
+    img.apply(&first);
+    sm.begin(3);
+    sm.free(&b, e.paddr, 8).unwrap();
+    let plan = sm.commit(3).unwrap();
+    img.apply(&plan);
+    let good: HashMap<u64, Vec<u8>> = plan.queues.iter().map(|o| (o.oid, o.data.clone())).collect();
+    let tries = |objects: &HashMap<u64, Vec<u8>>| {
+        SpacemanWriter::load_with(plan.spaceman.clone(), &b, Some(&|o| objects.get(&o).cloned()))
+    };
+    tries(&good).unwrap();
+    // A queue tree missing from the checkpoint map.
+    let mut missing = good.clone();
+    missing.remove(&7001);
+    assert!(damaged(tries(&missing)));
+    // Flipped bits in either tree, resealed or not: refused or loaded, never a panic.
+    let mut rng = crate::write::btree::tests::Rng(21);
+    for _ in 0..300 {
+        let mut o = good.clone();
+        let oid = if rng.next() % 2 == 0 { 7000 } else { 7001 };
+        let blk = o.get_mut(&oid).unwrap();
+        blk[(rng.next() % 4096) as usize] ^= 1 << (rng.next() % 8);
+        if rng.next() % 2 == 0 {
+            object::seal(blk);
+        }
+        let _ = tries(&o);
+    }
+    // A queued run outside the container, one that overlaps another.
+    let bad_run = |paddr: u64, count: u64| {
+        let es = [FreeEntry { xid: 3, paddr, count }];
+        let built = crate::write::freequeue::build(4096, 7001, 3, &es, 8, &mut || None).unwrap();
+        let mut o = good.clone();
+        o.insert(7001, built.objects[0].data.clone());
+        tries(&o)
+    };
+    assert!(damaged(bad_run(1 << 40, 4)));
+    assert!(damaged(bad_run(16380, 100)));
 }
