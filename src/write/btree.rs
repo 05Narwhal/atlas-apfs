@@ -53,6 +53,9 @@ const BTREE_UNWRITABLE: u32 = 0x80 | 0x100;
 /// The table of contents grows in steps of this many entries
 /// (`BTREE_TOC_ENTRY_INCREMENT`).
 const TOC_STEP: usize = 8;
+/// Entries a variable tree's table starts with (measured: an empty `mkapfs`
+/// root has 16, as has the four-record file-system root).
+const TOC_MIN: usize = 16;
 /// A fixed tree's "no value" offset (a ghost record).
 const GHOST: u16 = 0xFFFF;
 /// An empty free list's offset.
@@ -1016,7 +1019,7 @@ pub(crate) struct NodeShape<'a> {
 /// tree reserves room for as many entries as the node could ever hold
 /// (rounded up to the increment): measured on `mkapfs` trees, 112 entries
 /// for 16-byte keys and values and 144 for a free queue's 16 and 8 at 4 KiB.
-/// A variable tree's table grows in steps of the increment.
+/// A variable tree's table starts at 16 entries and grows in steps of the increment.
 pub(crate) fn toc_bytes(layout: Layout, bs: usize, leaf: bool, count: usize) -> usize {
     match layout {
         Layout::Fixed { key, value } => {
@@ -1025,7 +1028,7 @@ pub(crate) fn toc_bytes(layout: Layout, bs: usize, leaf: bool, count: usize) -> 
             let per = 4 + usize::from(key) + value;
             ((bs - NODE_HEADER_END - INFO_LEN) / per).next_multiple_of(TOC_STEP) * 4
         }
-        Layout::Variable => count.next_multiple_of(TOC_STEP) * 8,
+        Layout::Variable => count.max(TOC_MIN).next_multiple_of(TOC_STEP) * 8,
     }
 }
 

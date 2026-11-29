@@ -1033,15 +1033,17 @@ impl SpacemanWriter {
     /// slot go to new homes in the internal pool; the old homes are queued.
     /// Returns the blocks and the new space manager object.
     pub fn commit(&mut self, xid: u64) -> Result<CommitPlan> {
-        self.commit_with(xid, &mut || None)
+        self.commit_with(xid, None)
     }
 
-    /// As [`Self::commit`]; `new_oid` gives ephemeral object ids for a free
-    /// queue tree that needs more than its root node.
+    /// As [`Self::commit`]; `new_oid`, when there is one, gives ephemeral
+    /// object ids for a free queue tree that needs more than its root node
+    /// (it is called only when the tree is built, never for the dry run that
+    /// comes first).
     pub fn commit_with(
         &mut self,
         xid: u64,
-        new_oid: &mut dyn FnMut() -> Option<u64>,
+        mut new_oid: Option<&mut dyn FnMut() -> u64>,
     ) -> Result<CommitPlan> {
         let dirty: Vec<usize> = (0..self.chunks.len())
             .filter(|&i| self.chunks[i].dirty)
@@ -1058,10 +1060,10 @@ impl SpacemanWriter {
         if need > self.pool_free() || self.ip_head == RING_END {
             return Err(no_space(need, self.pool_free(), "internal pool full"));
         }
-        // The queue trees must hold what this commit queues (every block it
-        // moves is queued once, plus the pool's bitmap slot is not a block
-        // of the pool): a dry run with the worst case, before anything moves.
-        self.check_queues_fit(xid, need as usize, new_oid)?;
+        // The queue trees must hold what this commit queues (the old home of
+        // every block it moves): a dry run with those exact entries, before
+        // anything moves.
+        self.check_queues_fit(xid, new_oid.is_some())?;
         self.xid = xid;
         let mut writes = Vec::new();
         let mut dirty_cibs: BTreeSet<usize> = BTreeSet::new();
@@ -1133,7 +1135,7 @@ impl SpacemanWriter {
         }
         self.tx_alloc.clear();
         self.tx_ip.clear();
-        let queues = self.queue_objects(xid, new_oid)?;
+        let queues = self.queue_objects(xid, &mut new_oid)?;
         Ok(CommitPlan {
             writes,
             spaceman: self.emit(Some(xid)),
@@ -1150,19 +1152,41 @@ impl SpacemanWriter {
         )
     }
 
-    fn check_queues_fit(
-        &self,
-        xid: u64,
-        extra_ip: usize,
-        new_oid: &mut dyn FnMut() -> Option<u64>,
-    ) -> Result<()> {
+    /// The old homes a commit would move: bitmaps of dirty chunks, their
+    /// chunk-info blocks and address blocks.
+    fn old_homes(&self) -> Vec<u64> {
+        let dirty: Vec<usize> = (0..self.chunks.len())
+            .filter(|&i| self.chunks[i].dirty)
+            .collect();
+        let cibs: BTreeSet<usize> = dirty.iter().map(|&ci| ci / self.per_cib).collect();
+        let mut homes: Vec<u64> = dirty
+            .iter()
+            .map(|&ci| self.chunks[ci].bitmap_addr)
+            .filter(|&a| a != 0)
+            .collect();
+        homes.extend(cibs.iter().map(|&i| self.cib_addrs[i]));
+        if !self.cab_addrs.is_empty() {
+            let cabs: BTreeSet<usize> = cibs.iter().map(|&i| i / self.per_cab).collect();
+            homes.extend(cabs.iter().map(|&i| self.cab_addrs[i]));
+        }
+        homes
+    }
+
+    /// Whether a commit now would fit the free queue trees' node limits.
+    /// `NoSpace` ("free queue full") when it would not: the pool's queue has
+    /// room for about 140 runs of blocks (its tree is one node on every
+    /// container measured), so a transaction that has moved more space map
+    /// blocks than that must be committed before it takes more work.
+    pub fn commit_fits(&self, xid: u64, have_oids: bool) -> Result<()> {
+        self.check_queues_fit(xid, have_oids)
+    }
+
+    fn check_queues_fit(&self, xid: u64, have_oids: bool) -> Result<()> {
         let main: Vec<FreeEntry> = self.main_queue.values().copied().collect();
-        // Worst case for the pool: every block moved is queued, none merges.
         let mut ip = self.ip_queue.clone();
-        let top = ip.iter().map(|e| e.paddr).max().unwrap_or(0) + 4;
-        ip.extend((0..extra_ip as u64).map(|k| FreeEntry {
+        ip.extend(self.old_homes().into_iter().map(|paddr| FreeEntry {
             xid,
-            paddr: top + k * 2,
+            paddr,
             count: 1,
         }));
         for (i, entries) in [(0usize, &ip), (1, &main)] {
@@ -1173,12 +1197,10 @@ impl SpacemanWriter {
                 }
                 return Err(SpaceError::Unsupported("a free queue without a tree"));
             }
-            // Dry run: the ids it takes are not kept, so use made-up ones
-            // unless the caller has none to give at all.
-            let any = new_oid().is_some();
+            // Dry run: made-up ids, none taken from the caller.
             let mut fake = 1u64 << 62;
             let mut ids = || {
-                any.then(|| {
+                have_oids.then(|| {
                     fake += 1;
                     fake
                 })
@@ -1191,7 +1213,7 @@ impl SpacemanWriter {
     fn queue_objects(
         &self,
         xid: u64,
-        new_oid: &mut dyn FnMut() -> Option<u64>,
+        new_oid: &mut Option<&mut dyn FnMut() -> u64>,
     ) -> Result<Vec<EphObject>> {
         let main: Vec<FreeEntry> = self.main_queue.values().copied().collect();
         let mut out = Vec::new();
@@ -1200,7 +1222,8 @@ impl SpacemanWriter {
             if root == 0 {
                 continue;
             }
-            let built = freequeue::build(self.bs, root, xid, entries, limit, new_oid)?;
+            let mut ids = || new_oid.as_mut().map(|f| f());
+            let built = freequeue::build(self.bs, root, xid, entries, limit, &mut ids)?;
             out.extend(built.objects);
         }
         Ok(out)

@@ -426,6 +426,7 @@ mod real {
             ("a2-omap-many.img", 1),
             ("a2-omap-sparse.img", 2),
             ("a2-fstree.img", 3),
+            ("a2-omap-emptied.img", 4),
         ] {
             let dst = std::path::Path::new(&out).join(name);
             std::fs::copy(&src, &dst).unwrap();
@@ -498,6 +499,11 @@ mod real {
                         paddr: 0,
                     };
                     comap.put(&mut io, 9000 + i, 1, e, PutMode::Insert).unwrap();
+                }
+            }
+            if scenario == 4 {
+                for i in 0..400u64 {
+                    comap.drop_entry(&mut io, 9000 + i, 1).unwrap();
                 }
             }
             if scenario == 2 {

@@ -753,7 +753,7 @@ fn the_queues_survive_every_commit_through_their_trees() {
             sm.free(&b, e.paddr, e.count).unwrap();
         }
         let plan = sm
-            .commit_with(x, &mut || None)
+            .commit_with(x, None)
             .unwrap_or_else(|e| panic!("tx {x}: {e:?}"));
         img.apply(&plan);
         let objects: HashMap<u64, Vec<u8>> = plan
@@ -838,4 +838,46 @@ fn a_hostile_queue_is_refused_not_trusted() {
     };
     assert!(damaged(bad_run(1 << 40, 4)));
     assert!(damaged(bad_run(16380, 100)));
+}
+
+#[test]
+#[allow(clippy::print_stderr)]
+fn the_queues_hold_the_worst_case_on_a_big_container() {
+    // 611 chunks and 5 chunk-info blocks (a 20 GiB container); a pool of
+    // 3 x (chunks + CIBs) as mkapfs sizes it, and its one-node pool queue.
+    let chunks = 611u64;
+    let (img, mut raw) = build(20_000_000, 3 * (chunks + 5), false);
+    // The main queue's node limit scales with the device (116 on 1 GiB).
+    raw[SM_FQ + FQ_LEN + 24..SM_FQ + FQ_LEN + 26].copy_from_slice(&116u16.to_le_bytes());
+    object::seal(&mut raw);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    let mut prev: Vec<u64> = Vec::new();
+    let mut next_oid = 9000u64;
+    let (mut ip_max, mut main_max) = (0u64, 0u64);
+    for x in 2..=9u64 {
+        sm.begin(x);
+        sm.release(&b, x.saturating_sub(2)).unwrap();
+        let mut mine = Vec::new();
+        for ci in 0..chunks {
+            sm.hint = ci * BPC;
+            mine.push(sm.alloc(&b, 1, 4).unwrap()[0].paddr);
+        }
+        for p in &prev {
+            sm.free(&b, *p, 1).unwrap();
+        }
+        let mut ids = || {
+            next_oid += 1;
+            next_oid
+        };
+        let plan = sm
+            .commit_with(x, Some(&mut ids))
+            .unwrap_or_else(|e| panic!("tx {x}: {e:?}"));
+        img.apply(&plan);
+        let (main, ip) = sm.queued();
+        ip_max = ip_max.max(crate::write::freequeue::block_count(&ip));
+        main_max = main_max.max(crate::write::freequeue::block_count(&main));
+        prev = mine;
+    }
+    eprintln!("queued blocks at most: pool {ip_max}, main {main_max}");
 }
