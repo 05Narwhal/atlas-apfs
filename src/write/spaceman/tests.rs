@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! Valid, malformed and hostile space managers. The synthetic builder copies
+//! the layout `mkapfs` makes (measured in A1: `y3-apfs-write.md`, "Changes
+//! during build"); the `#[ignore]` test reads real `mkapfs` images.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::container::Container;
+use atlas_fs_core::error::Result as FsResult;
+use atlas_fs_core::io::block::{BlockSource, check_range};
+
+const BS: usize = 4096;
+const BPC: u64 = 32768;
+const IP_BM_BASE: u64 = 8;
+const IP_BASE: u64 = 24;
+
+/// A sparse block source: blocks never written read as zeros.
+struct Sparse {
+    total: u64,
+    blocks: Mutex<HashMap<u64, Vec<u8>>>,
+}
+
+impl BlockSource for Sparse {
+    fn len(&self) -> u64 {
+        self.total * BS as u64
+    }
+    fn sector_size(&self) -> u32 {
+        512
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> FsResult<()> {
+        check_range(offset, buf.len(), self.len())?;
+        let map = self.blocks.lock().unwrap();
+        for (i, out) in buf.iter_mut().enumerate() {
+            let at = offset + i as u64;
+            *out = map
+                .get(&(at / BS as u64))
+                .map_or(0, |b| b[(at % BS as u64) as usize]);
+        }
+        Ok(())
+    }
+}
+
+impl Sparse {
+    fn put(&self, paddr: u64, data: &[u8]) {
+        self.blocks.lock().unwrap().insert(paddr, data.to_vec());
+    }
+    fn apply(&self, plan: &CommitPlan) {
+        for w in &plan.writes {
+            self.put(w.paddr, &w.data);
+        }
+    }
+    fn blocks(self: &Arc<Self>) -> Blocks {
+        Blocks::new(self.clone(), BS as u32, self.total)
+    }
+}
+
+fn put32(b: &mut [u8], at: usize, v: u32) {
+    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put64(b: &mut [u8], at: usize, v: u64) {
+    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn physical(b: &mut [u8], paddr: u64, kind: u16) {
+    put64(b, 8, paddr);
+    put64(b, 16, 1);
+    put32(b, 24, u32::from(kind) | OBJ_PHYSICAL);
+    object::seal(b);
+}
+
+/// A container's space manager in the layout `mkapfs` makes: chunk 0 used up
+/// to the end of the pool, every other chunk untouched (no bitmap), a pool
+/// bitmap ring of 16 slots with slot 0 live. Returns the image and the
+/// space manager object. `cab`: put address blocks over the CIBs.
+fn build(total: u64, ip_count: u64, cab: bool) -> (Arc<Sparse>, Vec<u8>) {
+    let img = Arc::new(Sparse {
+        total,
+        blocks: Mutex::new(HashMap::new()),
+    });
+    let chunks = total.div_ceil(BPC) as usize;
+    let cibs = chunks.div_ceil(126);
+    let cabs = if cab { cibs.div_ceil(507) } else { 0 };
+    assert!(ip_count as usize > cibs + cabs);
+    let mut raw = vec![0u8; BS];
+    put64(&mut raw, 8, 1024);
+    put64(&mut raw, 16, 1);
+    put32(&mut raw, 24, 0x8000_0005);
+    put32(&mut raw, SM_BLOCK_SIZE, BS as u32);
+    put32(&mut raw, SM_BLOCKS_PER_CHUNK, BPC as u32);
+    put32(&mut raw, SM_CHUNKS_PER_CIB, 126);
+    put32(&mut raw, SM_CIBS_PER_CAB, 507);
+    put64(&mut raw, DEV_BLOCK_COUNT, total);
+    put64(&mut raw, DEV_CHUNK_COUNT, chunks as u64);
+    put32(&mut raw, DEV_CIB_COUNT, cibs as u32);
+    put32(&mut raw, DEV_CAB_COUNT, cabs as u32);
+    put32(&mut raw, DEV_ADDR_OFFSET, 384);
+    put64(&mut raw, SM_IP_BLOCK_COUNT, ip_count);
+    put32(&mut raw, SM_IP_BM_SIZE_BLOCKS, 1);
+    put32(&mut raw, SM_IP_BM_BLOCK_COUNT, 16);
+    put64(&mut raw, SM_IP_BM_BASE, IP_BM_BASE);
+    put64(&mut raw, SM_IP_BASE, IP_BASE);
+    put32(&mut raw, 148, 16);
+    raw[SM_IP_FREE_HEAD..SM_IP_FREE_HEAD + 2].copy_from_slice(&1u16.to_le_bytes());
+    raw[SM_IP_FREE_TAIL..SM_IP_FREE_TAIL + 2].copy_from_slice(&15u16.to_le_bytes());
+    put32(&mut raw, SM_IP_XID_OFFSET, 336);
+    put32(&mut raw, SM_IP_BITMAP_OFFSET, 344);
+    put32(&mut raw, SM_IP_FREE_NEXT_OFFSET, 352);
+    put64(&mut raw, 336, 1);
+    for i in 0..16usize {
+        let next = if i == 0 || i == 15 {
+            RING_END
+        } else {
+            (i + 1) as u16
+        };
+        raw[352 + i * 2..354 + i * 2].copy_from_slice(&next.to_le_bytes());
+    }
+    // Pool: chunk 0's bitmap, then the CIBs, then the CABs.
+    let bm0 = IP_BASE;
+    let cib_at = |i: usize| IP_BASE + 1 + i as u64;
+    let cab_at = |i: usize| IP_BASE + 1 + cibs as u64 + i as u64;
+    let used0 = IP_BASE + ip_count;
+    let mut bitmap0 = vec![0u8; BS];
+    for b in 0..used0 {
+        set_bit(&mut bitmap0, b, true);
+    }
+    img.put(bm0, &bitmap0);
+    let mut ip_bm = vec![0u8; BS];
+    for b in 0..(1 + cibs + cabs) as u64 {
+        set_bit(&mut ip_bm, b, true);
+    }
+    img.put(IP_BM_BASE, &ip_bm);
+    let mut free_total = 0u64;
+    for i in 0..cibs {
+        let lo = i * 126;
+        let hi = (lo + 126).min(chunks);
+        let mut b = vec![0u8; BS];
+        put32(&mut b, 32, i as u32);
+        put32(&mut b, 36, (hi - lo) as u32);
+        for (k, ci) in (lo..hi).enumerate() {
+            let first = ci as u64 * BPC;
+            let blocks = BPC.min(total - first);
+            let free = if ci == 0 { blocks - used0 } else { blocks };
+            free_total += free;
+            let at = 40 + k * 32;
+            put64(&mut b, at, 1);
+            put64(&mut b, at + 8, first);
+            put32(&mut b, at + 16, blocks as u32);
+            put32(&mut b, at + 20, free as u32);
+            put64(&mut b, at + 24, if ci == 0 { bm0 } else { 0 });
+        }
+        physical(&mut b, cib_at(i), TYPE_SPACEMAN_CIB);
+        img.put(cib_at(i), &b);
+    }
+    for i in 0..cabs {
+        let lo = i * 507;
+        let hi = (lo + 507).min(cibs);
+        let mut b = vec![0u8; BS];
+        put32(&mut b, 32, i as u32);
+        put32(&mut b, 36, (hi - lo) as u32);
+        for (k, c) in (lo..hi).enumerate() {
+            put64(&mut b, 40 + k * 8, cib_at(c));
+        }
+        physical(&mut b, cab_at(i), TYPE_SPACEMAN_CAB);
+        img.put(cab_at(i), &b);
+    }
+    put64(&mut raw, DEV_FREE_COUNT, free_total);
+    if cab {
+        for i in 0..cabs {
+            put64(&mut raw, 384 + i * 8, cab_at(i));
+        }
+    } else {
+        for i in 0..cibs {
+            put64(&mut raw, 384 + i * 8, cib_at(i));
+        }
+    }
+    object::seal(&mut raw);
+    (img, raw)
+}
+
+fn load(img: &Arc<Sparse>, raw: &[u8]) -> Result<SpacemanWriter> {
+    SpacemanWriter::load(raw.to_vec(), &img.blocks())
+}
+
+/// The object with its free queue counts cleared and resealed: the queue
+/// trees are A2's, so a reloaded plan must not look queued.
+fn without_queues(raw: &[u8]) -> Vec<u8> {
+    let mut r = raw.to_vec();
+    for i in 0..2 {
+        put64(&mut r, SM_FQ + i * FQ_LEN, 0);
+        put64(&mut r, SM_FQ + i * FQ_LEN + 16, 0);
+    }
+    object::seal(&mut r);
+    r
+}
+
+fn damaged(r: Result<SpacemanWriter>) -> bool {
+    matches!(r, Err(SpaceError::Damaged(_)))
+}
+
+#[test]
+fn loads_and_re_emits_byte_identical() {
+    for (total, ip, cab) in [
+        (16384, 6, false),
+        (262_144, 27, false),
+        (20_000_000, 40, false),
+        (20_000_000, 40, true),
+    ] {
+        let (img, raw) = build(total, ip, cab);
+        let sm = load(&img, &raw).unwrap();
+        assert_eq!(sm.emit(None), raw, "{total} blocks, cab {cab}");
+        // Chunk-info and address blocks regenerate to what was read.
+        let b = img.blocks();
+        for (i, &a) in sm.cib_addrs.iter().enumerate() {
+            assert_eq!(sm.cib_block(i, a, sm.cib_xids[i]), b.block(a).unwrap());
+        }
+        for (i, &a) in sm.cab_addrs.iter().enumerate() {
+            assert_eq!(sm.cab_block(i, a, sm.cab_xids[i]), b.block(a).unwrap());
+        }
+        assert_eq!(sm.free_count(), total - IP_BASE - ip);
+        assert_eq!(sm.chunks.len() as u64, total.div_ceil(BPC));
+    }
+}
+
+#[test]
+fn allocation_is_contiguous_next_fit_and_stays_in_the_chunk() {
+    let (img, raw) = build(16384, 6, false); // one partial chunk: 16384 of 32768 blocks
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    let first_free = IP_BASE + 6;
+    let a = sm.alloc(&b, 100, 8).unwrap();
+    assert_eq!(
+        a,
+        vec![Extent {
+            paddr: first_free,
+            count: 100
+        }]
+    );
+    let c = sm.alloc(&b, 50, 8).unwrap();
+    assert_eq!(
+        c,
+        vec![Extent {
+            paddr: first_free + 100,
+            count: 50
+        }]
+    );
+    // Everything left is the tail: never a block past the container.
+    let rest = sm.free_count();
+    let all = sm.alloc(&b, rest, 8).unwrap();
+    assert_eq!(all.iter().map(|e| e.count).sum::<u64>(), rest);
+    assert!(all.iter().all(|e| e.paddr + e.count <= 16384));
+    assert_eq!(sm.free_count(), 0);
+    assert!(matches!(
+        sm.alloc(&b, 1, 8),
+        Err(SpaceError::Fs(Error::NoSpace { .. }))
+    ));
+    assert!(matches!(
+        sm.alloc(&b, 0, 8),
+        Err(SpaceError::Fs(Error::NoSpace { .. }))
+    ));
+}
+
+#[test]
+fn fragmented_allocation_takes_largest_runs_and_honours_the_cap() {
+    let (img, raw) = build(16384, 6, false);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    // Take everything, give back runs of 10, 20 and 30 blocks between used ones.
+    let all = sm.alloc(&b, sm.free_count(), 8).unwrap();
+    assert_eq!(all.len(), 1);
+    for (p, n) in [(1000u64, 10u64), (2000, 20), (3000, 30)] {
+        sm.mark(&b, p, n, false).unwrap();
+    }
+    sm.hint = 0;
+    let got = sm.alloc(&b, 55, 8).unwrap();
+    assert_eq!(got.iter().map(|e| e.count).sum::<u64>(), 55);
+    assert_eq!(got.len(), 3);
+    assert_eq!(sm.free_count(), 5);
+    // Over the extent cap: refused, nothing taken.
+    sm.mark(&b, 3000, 30, false).unwrap();
+    sm.mark(&b, 2000, 20, false).unwrap();
+    let before = sm.free_count();
+    let r = sm.alloc(&b, 50, 1);
+    assert!(
+        matches!(
+            r,
+            Err(SpaceError::Fs(Error::NoSpace {
+                what: "too fragmented",
+                ..
+            }))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(sm.free_count(), before);
+}
+
+#[test]
+fn a_block_taken_and_freed_in_one_transaction_never_queues() {
+    let (img, raw) = build(16384, 6, false);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    sm.begin(2);
+    let free0 = sm.free_count();
+    let e = sm.alloc(&b, 40, 8).unwrap()[0];
+    sm.free(&b, e.paddr + 10, 20).unwrap();
+    assert!(sm.queued().0.is_empty());
+    assert_eq!(sm.free_count(), free0 - 20);
+    // An older block is queued under this transaction.
+    sm.free(&b, 5, 1).unwrap();
+    assert_eq!(
+        sm.queued().0,
+        &[FreeEntry {
+            xid: 2,
+            paddr: 5,
+            count: 1
+        }]
+    );
+    // A range past the container is an error, not a panic.
+    assert!(sm.free(&b, 16380, 10).is_err());
+}
+
+#[test]
+fn release_waits_for_the_fallback_checkpoint() {
+    let (img, raw) = build(16384, 6, false);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    sm.begin(2);
+    let e = sm.alloc(&b, 8, 8).unwrap()[0];
+    sm.commit(2).unwrap();
+    // Tx 3 stops using the run: queued under 3.
+    sm.begin(3);
+    sm.free(&b, e.paddr, 8).unwrap();
+    let held = sm.free_count();
+    sm.commit(3).unwrap();
+    // Checkpoints 3 and 2 are the newest two at the start of tx 4: held.
+    sm.begin(4);
+    sm.release(&b, 2).unwrap();
+    assert_eq!(sm.free_count(), held);
+    sm.commit(4).unwrap();
+    // At the start of tx 5 the newest two are 4 and 3: the fallback is 3.
+    sm.begin(5);
+    sm.release(&b, 3).unwrap();
+    assert_eq!(sm.free_count(), held + 8);
+    assert!(sm.queued().0.is_empty());
+}
+
+#[test]
+fn a_hundred_commits_on_the_smallest_pool_never_run_out_and_always_reload() {
+    // mkapfs's 64 MiB container: a pool of 6 blocks, 2 of them live.
+    let (img, raw) = build(16384, 6, false);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    let mut prev: Vec<Extent> = Vec::new();
+    for x in 2..=120u64 {
+        sm.begin(x);
+        sm.release(&b, x.saturating_sub(2)).unwrap();
+        let got = sm.alloc(&b, 37, 64).unwrap();
+        for e in &prev {
+            sm.free(&b, e.paddr, e.count).unwrap();
+        }
+        let plan = sm.commit(x).unwrap_or_else(|e| panic!("tx {x}: {e:?}"));
+        img.apply(&plan);
+        let again = SpacemanWriter::load(without_queues(&plan.spaceman), &b)
+            .unwrap_or_else(|e| panic!("tx {x}: {e:?}"));
+        assert_eq!(again.free_count(), sm.free_count(), "tx {x}");
+        assert_eq!(again.ip_slot, sm.ip_slot);
+        prev = got;
+    }
+    let in_use = 16384 - sm.free_count();
+    assert!(
+        in_use < IP_BASE + 6 + 37 * 3 + 8,
+        "blocks leak: {in_use} in use"
+    );
+}
+
+#[test]
+fn commits_across_several_cibs_and_with_address_blocks_reload() {
+    for cab in [false, true] {
+        let total = 400 * BPC; // 400 chunks: 4 CIBs
+        let (img, raw) = build(total, 40, cab);
+        let b = img.blocks();
+        let mut sm = load(&img, &raw).unwrap();
+        assert_eq!(sm.cib_addrs.len(), 4);
+        sm.begin(2);
+        // Touch chunks in every CIB.
+        for ci in [0u64, 130, 260, 399] {
+            sm.hint = ci * BPC;
+            let e = sm.alloc(&b, 1000, 8).unwrap();
+            assert_eq!(e[0].paddr / BPC, ci);
+        }
+        let plan = sm.commit(2).unwrap();
+        // 4 bitmaps + 4 CIBs + the pool slot (+ 1 CAB).
+        assert_eq!(plan.writes.len(), 9 + usize::from(cab));
+        img.apply(&plan);
+        let again = SpacemanWriter::load(without_queues(&plan.spaceman), &b).unwrap();
+        assert_eq!(again.free_count(), sm.free_count());
+        assert_ne!(again.chunks[399].bitmap_addr, 0);
+        sm.begin(3);
+        sm.hint = 130 * BPC;
+        sm.alloc(&b, 10, 8).unwrap();
+        let plan = sm.commit(3).unwrap();
+        img.apply(&plan);
+        SpacemanWriter::load(without_queues(&plan.spaceman), &b).unwrap();
+    }
+}
+
+#[test]
+fn damaged_maps_are_refused_with_a_reason() {
+    let (img, raw) = build(262_144, 27, false);
+    let b = img.blocks();
+    // The free count of the device is wrong.
+    let mut r = raw.clone();
+    put64(&mut r, DEV_FREE_COUNT, 5);
+    object::seal(&mut r);
+    assert!(damaged(SpacemanWriter::load(r, &b)));
+    // A bitmap bit that the free count does not explain.
+    let mut bm = b.block(IP_BASE).unwrap();
+    bm[4000] |= 1;
+    img.put(IP_BASE, &bm);
+    assert!(damaged(load(&img, &raw)));
+    // A queued free: not supported yet, and not damage.
+    let (img, raw) = build(16384, 6, false);
+    let mut r = raw.clone();
+    put64(&mut r, SM_FQ + FQ_LEN, 1);
+    object::seal(&mut r);
+    assert!(matches!(load(&img, &r), Err(SpaceError::Unsupported(_))));
+    // A chunk bitmap outside the pool.
+    let mut cib = img.blocks().block(IP_BASE + 1).unwrap();
+    put64(&mut cib, 40 + 24, 9000);
+    object::seal(&mut cib);
+    img.put(IP_BASE + 1, &cib);
+    assert!(damaged(load(&img, &raw)));
+}
+
+#[test]
+fn hostile_bytes_never_panic() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for cab in [false, true] {
+        let (img, raw) = build(5 * BPC, 12, cab);
+        // Every bit of the object's fields, resealed so the checksum passes.
+        for bit_at in 0..(420 * 8) {
+            let mut r = raw.clone();
+            r[bit_at / 8] ^= 1 << (bit_at % 8);
+            object::seal(&mut r);
+            if let Ok(mut sm) = load(&img, &r) {
+                // A flip that survives the checks must still allocate and commit safely.
+                let b = img.blocks();
+                sm.begin(2);
+                let _ = sm.alloc(&b, 10, 4);
+                let _ = sm.commit(2);
+            }
+        }
+        // Random bytes in the CIB, CAB, bitmaps and the pool bitmap.
+        for _ in 0..3000 {
+            let blocks = img.blocks.lock().unwrap().clone();
+            let c = Arc::new(Sparse {
+                total: img.total,
+                blocks: Mutex::new(blocks),
+            });
+            let target = [IP_BM_BASE, IP_BASE, IP_BASE + 1, IP_BASE + 2][(next() % 4) as usize];
+            let mut blk = c
+                .blocks
+                .lock()
+                .unwrap()
+                .get(&target)
+                .cloned()
+                .unwrap_or_else(|| vec![0; BS]);
+            blk[(next() % 200) as usize] = next() as u8;
+            c.put(target, &blk);
+            if let Ok(mut sm) = SpacemanWriter::load(raw.clone(), &c.blocks()) {
+                sm.begin(2);
+                let _ = sm.alloc(&c.blocks(), 10, 4);
+                let _ = sm.commit(2);
+            }
+        }
+    }
+}
+
+/// Real `mkapfs` containers: set `ATLAS_APFS_IMAGES` to a folder with
+/// `s64M.img`, `s1G.img`, `cs.img` and `big.img` (a 20 GiB sparse one).
+#[test]
+#[ignore = "needs mkapfs images (A1 measurements)"]
+#[allow(clippy::print_stderr)]
+fn real_mkapfs_images_load_and_re_emit() {
+    use atlas_fs_core::io::file::FileSource;
+    let dir = std::env::var("ATLAS_APFS_IMAGES").expect("ATLAS_APFS_IMAGES");
+    for name in ["s64M.img", "s1G.img", "big.img", "cs.img"] {
+        let path = std::path::Path::new(&dir).join(name);
+        let c = Container::open(Arc::new(FileSource::open(&path).unwrap())).unwrap();
+        let m = c.ephemeral(c.superblock.spaceman_oid).unwrap();
+        let mut raw = vec![0u8; m.size as usize];
+        c.blocks.read(m.paddr, &mut raw).unwrap();
+        let sm = SpacemanWriter::load(raw.clone(), &c.blocks)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(sm.emit(None), raw, "{name}");
+        for (i, &a) in sm.cib_addrs.iter().enumerate() {
+            assert_eq!(
+                sm.cib_block(i, a, sm.cib_xids[i]),
+                c.blocks.block(a).unwrap(),
+                "{name} CIB {i}"
+            );
+        }
+        eprintln!(
+            "{name}: {} chunks, {} free, pool {} free",
+            sm.chunks.len(),
+            sm.free_count(),
+            sm.pool_free()
+        );
+    }
+}
+
+/// Writes what the space manager commits over copies of the real 64 MiB image
+/// (`a1-rotate.img`: an empty transaction; `a1-rewrite.img`: one chunk's
+/// bitmap and CIB moved) for `apfsck` to judge. The space manager object goes
+/// over its old block at the same xid: a structure check, not a crash-safe
+/// commit (that is A3's). `ATLAS_APFS_OUT` is the folder to write to.
+#[test]
+#[ignore = "needs mkapfs images and WSL's apfsck (A1 measurements)"]
+fn real_mkapfs_commit_for_apfsck() {
+    use atlas_fs_core::io::file::FileSource;
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = std::env::var("ATLAS_APFS_IMAGES").expect("ATLAS_APFS_IMAGES");
+    let out = std::env::var("ATLAS_APFS_OUT").expect("ATLAS_APFS_OUT");
+    let src = std::path::Path::new(&dir).join("s64M.img");
+    for (name, rewrite, rounds) in [
+        ("a1-rotate.img", false, 1),
+        ("a1-rotate3.img", false, 3),
+        ("a1-rewrite.img", true, 1),
+    ] {
+        let dst = std::path::Path::new(&out).join(name);
+        std::fs::copy(&src, &dst).unwrap();
+        let c = Container::open(Arc::new(FileSource::open(&dst).unwrap())).unwrap();
+        let m = c.ephemeral(c.superblock.spaceman_oid).unwrap();
+        let mut raw = vec![0u8; m.size as usize];
+        c.blocks.read(m.paddr, &mut raw).unwrap();
+        let mut sm = SpacemanWriter::load(raw, &c.blocks).unwrap();
+        let mut f = std::fs::OpenOptions::new().write(true).open(&dst).unwrap();
+        for _ in 0..rounds {
+            sm.begin(1);
+            if rewrite {
+                // Dirty chunk 0 with no net change.
+                let e = sm.alloc(&c.blocks, 4, 4).unwrap()[0];
+                sm.free(&c.blocks, e.paddr, e.count).unwrap();
+            }
+            let mut plan = sm.commit(1).unwrap();
+            // The free queue trees are A2's: stand in for "released" by clearing the
+            // old homes in the pool bitmap, so the pool shows what apfsck can check.
+            let ip_slot = plan.writes.last_mut().unwrap();
+            for e in sm.queued().1 {
+                set_bit(&mut ip_slot.data, e.paddr - sm.ip_base, false);
+            }
+            sm.ip_queue.clear();
+            sm.ip_bitmap = ip_slot.data.clone();
+            for w in &plan.writes {
+                f.seek(SeekFrom::Start(w.paddr * BS as u64)).unwrap();
+                f.write_all(&w.data).unwrap();
+            }
+            f.seek(SeekFrom::Start(m.paddr * BS as u64)).unwrap();
+            f.write_all(&without_queues(&plan.spaceman)).unwrap();
+        }
+        f.sync_all().unwrap();
+    }
+}

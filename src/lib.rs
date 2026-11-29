@@ -88,6 +88,8 @@ pub(crate) mod spaceman;
 )]
 pub mod test_container;
 pub mod volume;
+#[allow(dead_code, reason = "built ahead of its wiring (units A3 and A7)")]
+pub(crate) mod write;
 
 pub use volume::Volume;
 

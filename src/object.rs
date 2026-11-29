@@ -16,7 +16,10 @@ pub(crate) const TYPE_MASK: u32 = 0x0000_FFFF;
 #[cfg_attr(not(test), allow(dead_code, reason = "named for the test builder"))]
 pub(crate) const OBJ_EPHEMERAL: u32 = 0x8000_0000;
 /// Storage flag: the object id is the block address.
-#[cfg_attr(not(test), allow(dead_code, reason = "named for the test builder"))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "named for the test builder and the writer")
+)]
 pub(crate) const OBJ_PHYSICAL: u32 = 0x4000_0000;
 /// Storage flag: the object is stored without a header (§3.5).
 pub(crate) const OBJ_NOHEADER: u32 = 0x2000_0000;
@@ -178,12 +181,13 @@ pub(crate) fn verify(
     Ok(header)
 }
 
-/// Writes the checksum of `block` into its first 8 bytes. For the test
-/// builder and fuzz seeds.
-#[cfg(any(test, feature = "test-util"))]
+/// Writes the checksum of `block` into its first 8 bytes: the test builder,
+/// fuzz seeds and the writer.
 pub(crate) fn seal(block: &mut [u8]) {
     let sum = fletcher64(block);
-    block[..8].copy_from_slice(&sum.to_le_bytes());
+    if let Some(head) = block.get_mut(..8) {
+        head.copy_from_slice(&sum.to_le_bytes());
+    }
 }
 
 #[cfg(test)]

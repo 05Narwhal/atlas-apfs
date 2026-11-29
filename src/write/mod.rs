@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! The APFS writer (design `y3-apfs-write.md`): built unit by unit, wired to
+//! the public API in A3 and A7. Until then it is reached by tests only.
+
+pub(crate) mod spaceman;
