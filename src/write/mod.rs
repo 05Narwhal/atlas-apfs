@@ -5,4 +5,5 @@
 //! the public API in A3 and A7. Until then it is reached by tests only.
 
 pub(crate) mod btree;
+pub(crate) mod omap;
 pub(crate) mod spaceman;
