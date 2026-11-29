@@ -485,6 +485,150 @@ fn hostile_bytes_never_panic() {
     }
 }
 
+#[test]
+fn hostile_frees_are_refused_and_change_nothing() {
+    let (img, raw) = build(16384, 6, false);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    sm.begin(2);
+    let before = sm.emit(None);
+    let free0 = sm.free_count();
+    // Block 0, the pool bitmap ring, the pool, a free block, past the end, empty.
+    for (p, n) in [
+        (0u64, 1u64),
+        (IP_BM_BASE, 3),
+        (IP_BASE, 2),
+        (IP_BASE - 3, 10),
+        (9000, 4),
+        (16380, 10),
+        (5, 0),
+    ] {
+        assert!(damaged_free(sm.free(&b, p, n)), "free {p}+{n}");
+    }
+    assert_eq!(sm.emit(None), before);
+    assert_eq!(sm.free_count(), free0);
+    assert!(sm.queued().0.is_empty());
+    // A used block frees once; the same block, or a range over it, is a double free.
+    sm.free(&b, 5, 3).unwrap();
+    assert!(damaged_free(sm.free(&b, 6, 1)));
+    assert!(damaged_free(sm.free(&b, 4, 3)));
+    assert!(damaged_free(sm.free(&b, 7, 2)));
+    assert_eq!(sm.queued().0.len(), 1);
+    // The pool: a free block cannot be given up, nor one twice.
+    assert!(sm.free_ip(IP_BASE + 4).is_err());
+    sm.free_ip(IP_BASE).unwrap();
+    assert!(sm.free_ip(IP_BASE).is_err());
+    // The allocator never hands out the pool or the ring even when its bitmap says free.
+    let mut bm = b.block(IP_BASE).unwrap();
+    for bit_at in IP_BM_BASE..IP_BASE + 6 {
+        set_bit(&mut bm, bit_at, false);
+    }
+    sm.chunks[0].bitmap = Some(bm);
+    sm.chunks[0].free += (IP_BASE + 6 - IP_BM_BASE) as u32;
+    sm.hint = 0;
+    let got = sm.alloc(&b, 100, 8).unwrap();
+    assert!(
+        got.iter()
+            .all(|e| e.paddr + e.count <= IP_BM_BASE || e.paddr >= IP_BASE + 6)
+    );
+}
+
+fn damaged_free(r: Result<()>) -> bool {
+    matches!(r, Err(SpaceError::Damaged(_)))
+}
+
+#[test]
+fn a_release_that_would_fail_releases_nothing() {
+    let (img, raw) = build(16384, 6, false);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    sm.begin(2);
+    sm.free(&b, 5, 2).unwrap();
+    // A due entry over blocks that are already free (as a hostile double free would leave it).
+    sm.main_queue.insert(
+        9000,
+        FreeEntry {
+            xid: 2,
+            paddr: 9000,
+            count: 3,
+        },
+    );
+    let (free0, queued0) = (sm.free_count(), sm.queued());
+    assert!(sm.release(&b, 2).is_err());
+    assert_eq!(sm.free_count(), free0);
+    assert_eq!(sm.queued(), queued0);
+}
+
+#[test]
+fn a_commit_without_pool_room_changes_nothing() {
+    // 4 chunks, a pool of 3 blocks: bitmap 0 and the CIB live, one free.
+    let (img, raw) = build(4 * BPC, 3, false);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    sm.begin(2);
+    for ci in 0..4u64 {
+        sm.hint = ci * BPC;
+        sm.alloc(&b, 5, 4).unwrap();
+    }
+    let before = sm.emit(None);
+    let (cibs, slot, head) = (sm.cib_addrs.clone(), sm.ip_slot, sm.ip_head);
+    let r = sm.commit(2);
+    assert!(matches!(
+        r,
+        Err(SpaceError::Fs(Error::NoSpace {
+            what: "internal pool full",
+            ..
+        }))
+    ));
+    assert_eq!(sm.emit(None), before);
+    assert_eq!(
+        (sm.cib_addrs.clone(), sm.ip_slot, sm.ip_head),
+        (cibs, slot, head)
+    );
+    assert!(sm.chunks.iter().all(|c| c.dirty));
+}
+
+/// `mkapfs` sizes the pool at 3 x (chunks + CIBs) (measured: 6, 27, 486 blocks
+/// for 1, 8, 160 chunks): live homes, homes queued by the previous
+/// transaction, and the new ones. Dirtying every chunk in every transaction
+/// needs exactly that with the release at "not newer than the older of the
+/// two newest checkpoints" and runs out one generation later if it waited
+/// for "older than".
+#[test]
+fn the_pool_mkapfs_sizes_holds_the_release_rule_and_no_less() {
+    fn run(lag: u64) -> Option<u64> {
+        let chunks = 5u64;
+        let (img, raw) = build(chunks * BPC, 3 * (chunks + 1), false);
+        let b = img.blocks();
+        let mut sm = load(&img, &raw).unwrap();
+        let mut prev: Vec<u64> = Vec::new();
+        for x in 2..=14u64 {
+            sm.begin(x);
+            sm.release(&b, x.saturating_sub(lag)).unwrap();
+            let mut mine = Vec::new();
+            for ci in 0..chunks {
+                sm.hint = ci * BPC;
+                mine.push(sm.alloc(&b, 1, 4).unwrap()[0].paddr);
+            }
+            for p in &prev {
+                sm.free(&b, *p, 1).unwrap();
+            }
+            match sm.commit(x) {
+                Ok(plan) => img.apply(&plan),
+                Err(SpaceError::Fs(Error::NoSpace { .. })) => return Some(x),
+                Err(e) => panic!("tx {x}: {e:?}"),
+            }
+            prev = mine;
+        }
+        None
+    }
+    assert_eq!(run(2), None, "not newer than the older fallback");
+    assert!(
+        run(3).is_some(),
+        "waiting for strictly older needs a fourth generation"
+    );
+}
+
 /// Real `mkapfs` containers: set `ATLAS_APFS_IMAGES` to a folder with
 /// `s64M.img`, `s1G.img`, `cs.img` and `big.img` (a 20 GiB sparse one).
 #[test]

@@ -21,7 +21,7 @@
     clippy::indexing_slicing
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::bytes::{le_u16, le_u32, le_u64};
 use crate::container::Blocks;
@@ -157,7 +157,9 @@ pub(crate) struct SpacemanWriter {
     ip_head: u16,
     ip_tail: u16,
     ip_next: Vec<u16>,
-    main_queue: Vec<FreeEntry>,
+    main_queue: BTreeMap<u64, FreeEntry>,
+    /// Blocks never allocated and never freed: block 0, the pool and its ring, the checkpoint rings.
+    reserved: Vec<(u64, u64)>,
     ip_queue: Vec<FreeEntry>,
     xid: u64,
     hint: u64,
@@ -474,7 +476,12 @@ impl SpacemanWriter {
             ip_head,
             ip_tail,
             ip_next,
-            main_queue: Vec::new(),
+            main_queue: BTreeMap::new(),
+            reserved: vec![
+                (0, 1),
+                (ip_bm_base, ip_bm_base + ip_slots as u64),
+                (ip_base, ip_base + ip_count),
+            ],
             ip_queue: Vec::new(),
             xid: hdr.xid,
             hint: 0,
@@ -494,8 +501,11 @@ impl SpacemanWriter {
     }
 
     /// Blocks queued to be freed, main device and pool.
-    pub fn queued(&self) -> (&[FreeEntry], &[FreeEntry]) {
-        (&self.main_queue, &self.ip_queue)
+    pub fn queued(&self) -> (Vec<FreeEntry>, Vec<FreeEntry>) {
+        (
+            self.main_queue.values().copied().collect(),
+            self.ip_queue.clone(),
+        )
     }
 
     /// Starts transaction `xid`: later frees are queued under it.
@@ -562,10 +572,68 @@ impl SpacemanWriter {
         Ok(())
     }
 
+    /// Marks `[lo, hi)` as blocks the allocator never hands out and `free`
+    /// refuses (the checkpoint rings, which the transaction layer knows).
+    pub fn reserve(&mut self, lo: u64, hi: u64) {
+        self.reserved.push((lo, hi));
+    }
+
+    fn touches_reserved(&self, lo: u64, hi: u64) -> bool {
+        self.reserved.iter().any(|&(a, b)| lo < b && a < hi)
+    }
+
+    /// `[paddr, paddr + len)` without the reserved blocks: usually one piece.
+    fn pieces(&self, paddr: u64, len: u64) -> Vec<(u64, u64)> {
+        let mut out = vec![(paddr, paddr + len)];
+        for &(a, b) in &self.reserved {
+            out = out
+                .into_iter()
+                .flat_map(|(lo, hi)| {
+                    if lo >= b || a >= hi {
+                        return vec![(lo, hi)];
+                    }
+                    let mut v = Vec::new();
+                    if lo < a {
+                        v.push((lo, a));
+                    }
+                    if b < hi {
+                        v.push((b, hi));
+                    }
+                    v
+                })
+                .collect();
+        }
+        out.into_iter().map(|(lo, hi)| (lo, hi - lo)).collect()
+    }
+
+    /// Every block of `[lo, hi)` is in use now.
+    fn require_used(&mut self, blocks: &Blocks, lo: u64, hi: u64) -> Result<()> {
+        if hi > self.block_count || lo >= hi {
+            return Err(SpaceError::Damaged("block range"));
+        }
+        let mut at = lo;
+        while at < hi {
+            let ci = (at / u64::from(self.bpc)) as usize;
+            let first = self
+                .chunks
+                .get(ci)
+                .ok_or(SpaceError::Damaged("chunk index"))?
+                .first;
+            let upto = hi.min(first + u64::from(self.chunks[ci].blocks));
+            let bm = self.bitmap(blocks, ci)?;
+            if (at..upto).any(|b| !bit(bm, b - first)) {
+                return Err(SpaceError::Damaged("freeing a block that is free"));
+            }
+            at = upto;
+        }
+        Ok(())
+    }
+
     /// Allocates `count` blocks for data or objects: one contiguous run
     /// first (next fit from the last allocation), else the largest free runs,
-    /// at most `max_extents` of them. `NoSpace` is decided before any bit
-    /// changes.
+    /// at most `max_extents` of them. Never a reserved block (block 0, the
+    /// pool, its bitmap ring, what `reserve` added). `NoSpace` is decided
+    /// before any bit changes.
     pub fn alloc(
         &mut self,
         blocks: &Blocks,
@@ -596,15 +664,21 @@ impl SpacemanWriter {
             if pass == n && from == 0 {
                 continue;
             }
-            let bm = self.bitmap(blocks, ci)?;
             let mut at = from;
-            while let Some((s, len)) = next_zero_run(bm, cblocks, at) {
-                if len >= count {
-                    let paddr = first + s;
+            loop {
+                let bm = self.bitmap(blocks, ci)?;
+                let Some((s, len)) = next_zero_run(bm, cblocks, at) else {
+                    break;
+                };
+                at = s + len;
+                if let Some(&(paddr, _)) = self
+                    .pieces(first + s, len)
+                    .iter()
+                    .find(|&&(_, plen)| plen >= count)
+                {
                     self.take(blocks, paddr, count)?;
                     return Ok(vec![Extent { paddr, count }]);
                 }
-                at = s + len;
             }
         }
         // Fragmented: the largest runs first.
@@ -614,10 +688,13 @@ impl SpacemanWriter {
                 continue;
             }
             let (first, cblocks) = (self.chunks[ci].first, u64::from(self.chunks[ci].blocks));
-            let bm = self.bitmap(blocks, ci)?;
             let mut at = 0;
-            while let Some((s, len)) = next_zero_run(bm, cblocks, at) {
-                runs.push((first + s, len));
+            loop {
+                let bm = self.bitmap(blocks, ci)?;
+                let Some((s, len)) = next_zero_run(bm, cblocks, at) else {
+                    break;
+                };
+                runs.extend(self.pieces(first + s, len));
                 at = s + len;
             }
         }
@@ -655,11 +732,30 @@ impl SpacemanWriter {
     /// Frees `[paddr, paddr + count)`. Blocks this transaction allocated go
     /// straight back; anything else may still be reached by the previous
     /// checkpoint and is queued under this transaction's xid (design §4.3).
+    ///
+    /// The range comes from file system records, which are hostile: it is
+    /// refused (`Damaged`, nothing changed) when it is empty, leaves the
+    /// container, touches a reserved block, holds a block that is already
+    /// free, or overlaps a run already queued (a block freed twice).
     pub fn free(&mut self, blocks: &Blocks, paddr: u64, count: u64) -> Result<()> {
         let end = paddr
             .checked_add(count)
             .ok_or(SpaceError::Damaged("block range"))?;
-        // The parts allocated in this transaction.
+        if count == 0 || end > self.block_count {
+            return Err(SpaceError::Damaged("block range"));
+        }
+        if self.touches_reserved(paddr, end) {
+            return Err(SpaceError::Damaged("freeing a reserved block"));
+        }
+        let before = self.main_queue.range(..paddr).next_back();
+        let after = self.main_queue.range(paddr..).next();
+        if before.is_some_and(|(_, e)| e.paddr + e.count > paddr)
+            || after.is_some_and(|(_, e)| e.paddr < end)
+        {
+            return Err(SpaceError::Damaged("freeing a block twice"));
+        }
+        self.require_used(blocks, paddr, end)?;
+        // From here nothing can fail. The parts allocated in this transaction:
         let mut direct: Vec<Extent> = Vec::new();
         let mut kept: Vec<Extent> = Vec::new();
         for t in std::mem::take(&mut self.tx_alloc) {
@@ -689,35 +785,27 @@ impl SpacemanWriter {
         for d in &direct {
             self.mark(blocks, d.paddr, d.count, false)?;
         }
-        // What is left of the range.
+        // What is left of the range goes to the queue.
         direct.sort_by_key(|e| e.paddr);
-        let mut rest: Vec<Extent> = Vec::new();
         let mut at = paddr;
-        for d in &direct {
-            if d.paddr > at {
-                rest.push(Extent {
-                    paddr: at,
-                    count: d.paddr - at,
-                });
+        let xid = self.xid;
+        let mut queue = |lo: u64, hi: u64| {
+            if lo < hi {
+                self.main_queue.insert(
+                    lo,
+                    FreeEntry {
+                        xid,
+                        paddr: lo,
+                        count: hi - lo,
+                    },
+                );
             }
+        };
+        for d in &direct {
+            queue(at, d.paddr);
             at = d.paddr + d.count;
         }
-        if at < end {
-            rest.push(Extent {
-                paddr: at,
-                count: end - at,
-            });
-        }
-        if end > self.block_count {
-            return Err(SpaceError::Damaged("block range"));
-        }
-        for r in rest {
-            self.main_queue.push(FreeEntry {
-                xid: self.xid,
-                paddr: r.paddr,
-                count: r.count,
-            });
-        }
+        queue(at, end);
         Ok(())
     }
 
@@ -725,25 +813,37 @@ impl SpacemanWriter {
     /// `oldest_fallback_xid`, the older of the two newest checkpoints. A run
     /// queued by transaction `x` holds blocks only checkpoint `x - 1` and
     /// earlier reach, so it is free to reuse once `x - 1` stops being one of
-    /// the two newest (design §4.3, measured in A1).
+    /// the two newest (design §4.3, measured in A1). Every due run is
+    /// checked before the first bit changes.
     pub fn release(&mut self, blocks: &Blocks, oldest_fallback_xid: u64) -> Result<()> {
-        let queue = std::mem::take(&mut self.main_queue);
-        let (due, keep): (Vec<_>, Vec<_>) = queue
-            .into_iter()
-            .partition(|e| e.xid <= oldest_fallback_xid);
-        self.main_queue = keep;
-        for e in due {
+        let due: Vec<FreeEntry> = self
+            .main_queue
+            .values()
+            .filter(|e| e.xid <= oldest_fallback_xid)
+            .copied()
+            .collect();
+        for e in &due {
+            self.require_used(blocks, e.paddr, e.paddr + e.count)?;
+        }
+        let ip_due: Vec<FreeEntry> = self
+            .ip_queue
+            .iter()
+            .filter(|e| e.xid <= oldest_fallback_xid)
+            .copied()
+            .collect();
+        if ip_due
+            .iter()
+            .any(|e| !bit(&self.ip_bitmap, e.paddr - self.ip_base))
+        {
+            return Err(SpaceError::Damaged("releasing a pool block that is free"));
+        }
+        for e in &due {
+            self.main_queue.remove(&e.paddr);
             self.mark(blocks, e.paddr, e.count, false)?;
         }
-        let queue = std::mem::take(&mut self.ip_queue);
-        let (due, keep): (Vec<_>, Vec<_>) = queue
-            .into_iter()
-            .partition(|e| e.xid <= oldest_fallback_xid);
-        self.ip_queue = keep;
-        for e in due {
-            for b in e.paddr..e.paddr + e.count {
-                set_bit(&mut self.ip_bitmap, b - self.ip_base, false);
-            }
+        self.ip_queue.retain(|e| e.xid > oldest_fallback_xid);
+        for e in &ip_due {
+            set_bit(&mut self.ip_bitmap, e.paddr - self.ip_base, false);
         }
         Ok(())
     }
@@ -761,6 +861,11 @@ impl SpacemanWriter {
     pub fn free_ip(&mut self, paddr: u64) -> Result<()> {
         if paddr < self.ip_base || paddr - self.ip_base >= self.ip_count {
             return Err(SpaceError::Damaged("pool block"));
+        }
+        if !bit(&self.ip_bitmap, paddr - self.ip_base)
+            || self.ip_queue.iter().any(|e| e.paddr == paddr)
+        {
+            return Err(SpaceError::Damaged("freeing a pool block that is free"));
         }
         if self.tx_ip.remove(&paddr) {
             set_bit(&mut self.ip_bitmap, paddr - self.ip_base, false);
@@ -827,16 +932,21 @@ impl SpacemanWriter {
         for (i, a) in first_level.iter().enumerate() {
             put64(&mut r, self.addr_offset + i * 8, *a);
         }
-        for (i, queue) in [&self.ip_queue, &self.main_queue].into_iter().enumerate() {
+        // The queue trees are written by the B-tree writer (A2); the counts
+        // here are unmerged runs, what the tree holds once it is (`sfq_count`
+        // as Apple counts it is unmeasured).
+        let ip = (
+            self.ip_queue.len(),
+            self.ip_queue.iter().map(|e| e.xid).min(),
+        );
+        let main = (
+            self.main_queue.len(),
+            self.main_queue.values().map(|e| e.xid).min(),
+        );
+        for (i, (n, oldest)) in [ip, main].into_iter().enumerate() {
             let at = SM_FQ + i * FQ_LEN;
-            // The queue trees are written by the B-tree writer (A2); the
-            // counts here are what the tree must hold once it is.
-            put64(&mut r, at, queue.len() as u64);
-            put64(
-                &mut r,
-                at + 16,
-                queue.iter().map(|e| e.xid).min().unwrap_or(0),
-            );
+            put64(&mut r, at, n as u64);
+            put64(&mut r, at + 16, oldest.unwrap_or(0));
         }
         r[SM_IP_FREE_HEAD..SM_IP_FREE_HEAD + 2].copy_from_slice(&self.ip_head.to_le_bytes());
         r[SM_IP_FREE_TAIL..SM_IP_FREE_TAIL + 2].copy_from_slice(&self.ip_tail.to_le_bytes());
@@ -860,11 +970,23 @@ impl SpacemanWriter {
     /// slot go to new homes in the internal pool; the old homes are queued.
     /// Returns the blocks and the new space manager object.
     pub fn commit(&mut self, xid: u64) -> Result<CommitPlan> {
-        self.xid = xid;
-        let mut writes = Vec::new();
         let dirty: Vec<usize> = (0..self.chunks.len())
             .filter(|&i| self.chunks[i].dirty)
             .collect();
+        // The pool must have room for every new home before anything moves:
+        // a commit that cannot finish changes nothing.
+        let cibs: BTreeSet<usize> = dirty.iter().map(|&ci| ci / self.per_cib).collect();
+        let cabs: BTreeSet<usize> = if self.cab_addrs.is_empty() {
+            BTreeSet::new()
+        } else {
+            cibs.iter().map(|&i| i / self.per_cab).collect()
+        };
+        let need = (dirty.len() + cibs.len() + cabs.len()) as u64;
+        if need > self.pool_free() || self.ip_head == RING_END {
+            return Err(no_space(need, self.pool_free(), "internal pool full"));
+        }
+        self.xid = xid;
+        let mut writes = Vec::new();
         let mut dirty_cibs: BTreeSet<usize> = BTreeSet::new();
         for &ci in &dirty {
             let new = self.alloc_ip()?;
