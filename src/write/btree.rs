@@ -304,7 +304,11 @@ impl TreeWriter {
         if let Some(want) = level
             && (node.level != want || node.flags & BTNODE_ROOT != 0)
         {
-            return Err(corrupt(cfg.structure, paddr, "child node level or root flag"));
+            return Err(corrupt(
+                cfg.structure,
+                paddr,
+                "child node level or root flag",
+            ));
         }
         let mut recs = Vec::with_capacity(node.len());
         for i in 0..node.len() {
@@ -379,11 +383,10 @@ impl TreeWriter {
                 .recs
                 .partition_point(|r| cmp(&r.key, key) != Ordering::Greater);
             let idx = upper.saturating_sub(1);
-            let child = n
-                .recs
-                .get(idx)
-                .and_then(child_id)
-                .ok_or_else(|| corrupt(self.cfg.structure, id, "index entry without a child"))?;
+            let child =
+                n.recs.get(idx).and_then(child_id).ok_or_else(|| {
+                    corrupt(self.cfg.structure, id, "index entry without a child")
+                })?;
             path.push((id, idx));
             if path.len() > usize::from(MAX_LEVEL) + 1 {
                 return Err(corrupt(self.cfg.structure, id, "tree is too deep"));
@@ -512,7 +515,14 @@ impl TreeWriter {
 
     /// Bytes a node of these records takes in a block.
     fn size_of(&self, recs: &[Rec], leaf: bool, root: bool) -> usize {
-        node_size(self.cfg.layout, self.bs, self.nonaligned(), leaf, recs, root)
+        node_size(
+            self.cfg.layout,
+            self.bs,
+            self.nonaligned(),
+            leaf,
+            recs,
+            root,
+        )
     }
 
     fn fits(&self, recs: &[Rec], leaf: bool, root: bool) -> bool {
@@ -549,11 +559,15 @@ impl TreeWriter {
         match self.cfg.layout {
             Layout::Fixed { key: k, value: v } => {
                 if key.len() != usize::from(k) || (val.is_some() && vlen != usize::from(v)) {
-                    return Err(Error::unsupported("a record of the wrong size for its tree"));
+                    return Err(Error::unsupported(
+                        "a record of the wrong size for its tree",
+                    ));
                 }
             }
             Layout::Variable => {
-                if val.is_none() || key.len() > usize::from(u16::MAX) || vlen > usize::from(u16::MAX)
+                if val.is_none()
+                    || key.len() > usize::from(u16::MAX)
+                    || vlen > usize::from(u16::MAX)
                 {
                     return Err(Error::unsupported("a record too large for its tree"));
                 }
@@ -586,7 +600,11 @@ impl TreeWriter {
             let new = ctx.io.alloc()?;
             if self.cfg.virtual_tree {
                 let map = ctx.map.as_mut().ok_or_else(|| {
-                    corrupt(self.cfg.structure, id, "a virtual tree without an object map")
+                    corrupt(
+                        self.cfg.structure,
+                        id,
+                        "a virtual tree without an object map",
+                    )
                 })?;
                 map.remap(&mut *ctx.io, id, new)?;
                 let n = self.node(id)?;
@@ -634,7 +652,11 @@ impl TreeWriter {
         let id = if self.cfg.virtual_tree {
             let oid = ctx.io.new_oid()?;
             let map = ctx.map.as_mut().ok_or_else(|| {
-                corrupt(self.cfg.structure, oid, "a virtual tree without an object map")
+                corrupt(
+                    self.cfg.structure,
+                    oid,
+                    "a virtual tree without an object map",
+                )
             })?;
             map.remap(&mut *ctx.io, oid, paddr)?;
             oid
@@ -664,7 +686,11 @@ impl TreeWriter {
             .ok_or_else(|| corrupt(self.cfg.structure, id, "node is not loaded"))?;
         if self.cfg.virtual_tree {
             let map = ctx.map.as_mut().ok_or_else(|| {
-                corrupt(self.cfg.structure, id, "a virtual tree without an object map")
+                corrupt(
+                    self.cfg.structure,
+                    id,
+                    "a virtual tree without an object map",
+                )
             })?;
             map.unmap(&mut *ctx.io, id)?;
         } else {
@@ -942,7 +968,11 @@ impl TreeWriter {
         if let (Some(pk), Some(first)) = (parent_key, recs.first())
             && pk != first.key.as_slice()
         {
-            return Err(corrupt(st, id, "index key differs from the child's first key"));
+            return Err(corrupt(
+                st,
+                id,
+                "index key differs from the child's first key",
+            ));
         }
         if level == 0 {
             for r in &recs {
@@ -1027,13 +1057,23 @@ pub(crate) fn node_size(
 pub(crate) fn encode_node(shape: &NodeShape<'_>, recs: &[Rec]) -> Result<Vec<u8>> {
     let bs = shape.bs;
     let root = shape.root_info.is_some();
-    let slot = |n: usize| if shape.nonaligned { n } else { n.next_multiple_of(8) };
+    let slot = |n: usize| {
+        if shape.nonaligned {
+            n
+        } else {
+            n.next_multiple_of(8)
+        }
+    };
     let fixed = matches!(shape.layout, Layout::Fixed { .. });
     let entry = if fixed { 4 } else { 8 };
     let count = recs.len();
     let toc_len = toc_bytes(shape.layout, bs, shape.level == 0, count);
     if count * entry > toc_len {
-        return Err(corrupt(shape.structure, shape.paddr, "table of contents overflow"));
+        return Err(corrupt(
+            shape.structure,
+            shape.paddr,
+            "table of contents overflow",
+        ));
     }
     let val_end = bs - if root { INFO_LEN } else { 0 };
     let key_start = NODE_HEADER_END + toc_len;

@@ -88,7 +88,13 @@ fn read_node(
     if data.len() != bs {
         return Err(bad(oid, "node size"));
     }
-    let header = object::verify(&data, 0, STRUCTURE, &[TYPE_BTREE, TYPE_BTREE_NODE], Some(oid))?;
+    let header = object::verify(
+        &data,
+        0,
+        STRUCTURE,
+        &[TYPE_BTREE, TYPE_BTREE_NODE],
+        Some(oid),
+    )?;
     if header.type_and_flags & OBJ_EPHEMERAL == 0 || header.subtype != u32::from(SUBTYPE) {
         return Err(bad(oid, "node is not an ephemeral free queue node"));
     }
@@ -262,7 +268,8 @@ pub(crate) fn build(
     let mut index = Vec::with_capacity(leaves.len());
     let mut leaf_objects = Vec::with_capacity(leaves.len());
     for leaf in &leaves {
-        let oid = new_oid().ok_or_else(|| Error::unsupported("a free queue of more than one node"))?;
+        let oid =
+            new_oid().ok_or_else(|| Error::unsupported("a free queue of more than one node"))?;
         let data = encode_node(&shape(bs, xid, 0, oid, None, TYPE_BTREE_NODE), leaf)?;
         index.push(Rec {
             key: leaf[0].key.clone(),

@@ -2,7 +2,11 @@
 // Copyright (C) 2026 Julian A. Loy.
 
 //! Tests of the B-tree writer on an in-memory block store.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -44,7 +48,11 @@ impl MemIo {
     /// Writes a flush's blocks and starts the next transaction.
     pub fn apply(&mut self, writes: Vec<BlockWrite>) {
         for w in writes {
-            assert!(self.fresh.contains(&w.paddr), "wrote a committed block {}", w.paddr);
+            assert!(
+                self.fresh.contains(&w.paddr),
+                "wrote a committed block {}",
+                w.paddr
+            );
             self.written.push(w.paddr);
             self.blocks.insert(w.paddr, w.data);
         }
@@ -66,10 +74,11 @@ impl BlockIo for MemIo {
         self.xid
     }
     fn read(&mut self, paddr: u64) -> Result<Vec<u8>> {
-        self.blocks
-            .get(&paddr)
-            .cloned()
-            .ok_or(Error::OutOfBounds { offset: paddr, len: 1, size: 0 })
+        self.blocks.get(&paddr).cloned().ok_or(Error::OutOfBounds {
+            offset: paddr,
+            len: 1,
+            size: 0,
+        })
     }
     fn alloc(&mut self) -> Result<u64> {
         self.next += 1;
@@ -99,7 +108,10 @@ pub(crate) struct MemMap {
 
 impl VirtualMap for MemMap {
     fn resolve(&mut self, _io: &mut dyn BlockIo, oid: u64) -> Result<u64> {
-        self.map.get(&oid).copied().ok_or(Error::NotFound { node: oid })
+        self.map
+            .get(&oid)
+            .copied()
+            .ok_or(Error::NotFound { node: oid })
     }
     fn remap(&mut self, io: &mut dyn BlockIo, oid: u64, paddr: u64) -> Result<()> {
         if let Some(old) = self.map.insert(oid, paddr) {
@@ -164,14 +176,10 @@ fn commit(io: &mut MemIo, tree: &mut TreeWriter) {
 fn contents(io: &mut MemIo, tree: &mut TreeWriter) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut ctx = Ctx { io, map: None };
     let mut out = Vec::new();
-    tree.scan(
-        &mut ctx,
-        &mut |_| Ordering::Greater,
-        &mut |r| {
-            out.push((r.key.clone(), r.val.clone().unwrap_or_default()));
-            Ok(true)
-        },
-    )
+    tree.scan(&mut ctx, &mut |_| Ordering::Greater, &mut |r| {
+        out.push((r.key.clone(), r.val.clone().unwrap_or_default()));
+        Ok(true)
+    })
     .unwrap();
     out
 }
@@ -180,19 +188,28 @@ fn contents(io: &mut MemIo, tree: &mut TreeWriter) -> Vec<(Vec<u8>, Vec<u8>)> {
 fn inserts_split_and_keep_order() {
     let mut io = MemIo::new();
     let mut tree = {
-        let mut ctx = Ctx { io: &mut io, map: None };
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
         TreeWriter::create(&mut ctx, omap_config(), BTREE_PHYSICAL | 0x4).unwrap()
     };
     let mut rng = Rng(0x1234_5678_9abc_def1);
     let mut want = std::collections::BTreeMap::new();
     for _ in 0..3000 {
         let k = rng.next() % 100_000;
-        let mut ctx = Ctx { io: &mut io, map: None };
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
         let r = tree.put(&mut ctx, &key(k, 1), Some(&val(k)), PutMode::Insert);
         assert_eq!(r.is_ok(), want.insert(k, ()).is_none());
     }
     {
-        let mut ctx = Ctx { io: &mut io, map: None };
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
         tree.check(&mut ctx).unwrap();
     }
     assert_eq!(tree.key_count(), want.len() as u64);
@@ -229,7 +246,9 @@ fn reader_records(io: &MemIo, root: u64, layout: Layout, subtype: u16) -> Vec<(V
     )
     .unwrap();
     let mut cursor = tree
-        .seek(std::sync::Arc::clone(&blocks), &mut |_| Ok(Ordering::Greater))
+        .seek(std::sync::Arc::clone(&blocks), &mut |_| {
+            Ok(Ordering::Greater)
+        })
         .unwrap();
     let mut out = Vec::new();
     while let Some((k, v)) = cursor.next().unwrap() {
@@ -244,7 +263,10 @@ const OMAP_LAYOUT: Layout = Layout::Fixed { key: 16, value: 16 };
 fn the_reader_reads_what_the_writer_wrote_and_old_blocks_are_never_touched() {
     let mut io = MemIo::new();
     let mut tree = {
-        let mut ctx = Ctx { io: &mut io, map: None };
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
         TreeWriter::create(&mut ctx, omap_config(), BTREE_PHYSICAL | 0x4).unwrap()
     };
     let mut rng = Rng(7);
@@ -252,12 +274,16 @@ fn the_reader_reads_what_the_writer_wrote_and_old_blocks_are_never_touched() {
     for round in 0..4 {
         for _ in 0..700 {
             let k = rng.next() % 5000;
-            let mut ctx = Ctx { io: &mut io, map: None };
-            if rng.next() % 3 == 0 {
+            let mut ctx = Ctx {
+                io: &mut io,
+                map: None,
+            };
+            if rng.next().is_multiple_of(3) {
                 tree.remove(&mut ctx, &key(k, 1)).unwrap();
                 want.remove(&k);
             } else {
-                tree.put(&mut ctx, &key(k, 1), Some(&val(k + round)), PutMode::Upsert).unwrap();
+                tree.put(&mut ctx, &key(k, 1), Some(&val(k + round)), PutMode::Upsert)
+                    .unwrap();
                 want.insert(k, val(k + round));
             }
         }
@@ -271,14 +297,20 @@ fn the_reader_reads_what_the_writer_wrote_and_old_blocks_are_never_touched() {
         tree.end_transaction();
         io.next_transaction();
         {
-            let mut ctx = Ctx { io: &mut io, map: None };
+            let mut ctx = Ctx {
+                io: &mut io,
+                map: None,
+            };
             tree.check(&mut ctx).unwrap();
         }
         let got = reader_records(&io, tree.root_id(), OMAP_LAYOUT, 0xB);
         let exp: Vec<_> = want.iter().map(|(k, v)| (key(*k, 1), v.clone())).collect();
         assert_eq!(got, exp, "round {round}");
         // A tree reopened from disk behaves the same.
-        let mut ctx = Ctx { io: &mut io, map: None };
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
         let mut again = TreeWriter::open(&mut ctx, omap_config(), tree.root_id()).unwrap();
         assert_eq!(again.key_count(), want.len() as u64);
         again.check(&mut ctx).unwrap();
@@ -289,13 +321,20 @@ fn the_reader_reads_what_the_writer_wrote_and_old_blocks_are_never_touched() {
 fn removing_everything_leaves_an_empty_root() {
     let mut io = MemIo::new();
     let mut tree = {
-        let mut ctx = Ctx { io: &mut io, map: None };
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
         TreeWriter::create(&mut ctx, omap_config(), BTREE_PHYSICAL | 0x4).unwrap()
     };
     let mut keys: Vec<u64> = (0..1500).collect();
     for k in &keys {
-        let mut ctx = Ctx { io: &mut io, map: None };
-        tree.put(&mut ctx, &key(*k, 1), Some(&val(*k)), PutMode::Insert).unwrap();
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
+        tree.put(&mut ctx, &key(*k, 1), Some(&val(*k)), PutMode::Insert)
+            .unwrap();
     }
     commit(&mut io, &mut tree);
     let mut rng = Rng(99);
@@ -303,14 +342,20 @@ fn removing_everything_leaves_an_empty_root() {
         keys.swap(i, (rng.next() % (i as u64 + 1)) as usize);
     }
     for (n, k) in keys.iter().enumerate() {
-        let mut ctx = Ctx { io: &mut io, map: None };
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
         assert!(tree.remove(&mut ctx, &key(*k, 1)).unwrap());
         assert!(!tree.remove(&mut ctx, &key(*k, 1)).unwrap());
         if n % 97 == 0 {
             tree.check(&mut ctx).unwrap();
         }
     }
-    let mut ctx = Ctx { io: &mut io, map: None };
+    let mut ctx = Ctx {
+        io: &mut io,
+        map: None,
+    };
     tree.check(&mut ctx).unwrap();
     assert_eq!((tree.key_count(), tree.node_count()), (0, 1));
     let w = tree.flush(&io).unwrap();
@@ -323,9 +368,13 @@ fn removing_everything_leaves_an_empty_root() {
 #[test]
 fn insert_replace_and_upsert_follow_their_modes() {
     let mut io = MemIo::new();
-    let mut ctx = Ctx { io: &mut io, map: None };
+    let mut ctx = Ctx {
+        io: &mut io,
+        map: None,
+    };
     let mut tree = TreeWriter::create(&mut ctx, omap_config(), BTREE_PHYSICAL | 0x4).unwrap();
-    tree.put(&mut ctx, &key(1, 1), Some(&val(1)), PutMode::Insert).unwrap();
+    tree.put(&mut ctx, &key(1, 1), Some(&val(1)), PutMode::Insert)
+        .unwrap();
     assert!(matches!(
         tree.put(&mut ctx, &key(1, 1), Some(&val(2)), PutMode::Insert),
         Err(Error::AlreadyExists { .. })
@@ -334,18 +383,34 @@ fn insert_replace_and_upsert_follow_their_modes() {
         tree.put(&mut ctx, &key(2, 1), Some(&val(2)), PutMode::Replace),
         Err(Error::NotFound { .. })
     ));
-    assert!(tree.put(&mut ctx, &key(1, 1), Some(&val(3)), PutMode::Replace).unwrap());
+    assert!(
+        tree.put(&mut ctx, &key(1, 1), Some(&val(3)), PutMode::Replace)
+            .unwrap()
+    );
     assert_eq!(tree.get(&mut ctx, &key(1, 1)).unwrap(), Some(val(3)));
     assert_eq!(tree.get(&mut ctx, &key(9, 9)).unwrap(), None);
     assert_eq!(tree.key_count(), 1);
     // A record of the wrong size is refused before anything changes.
-    assert!(tree.put(&mut ctx, &[1, 2, 3], Some(&val(1)), PutMode::Insert).is_err());
-    assert!(tree.put(&mut ctx, &key(5, 5), Some(&[1u8; 8]), PutMode::Insert).is_err());
+    assert!(
+        tree.put(&mut ctx, &[1, 2, 3], Some(&val(1)), PutMode::Insert)
+            .is_err()
+    );
+    assert!(
+        tree.put(&mut ctx, &key(5, 5), Some(&[1u8; 8]), PutMode::Insert)
+            .is_err()
+    );
     assert_eq!(tree.key_count(), 1);
     // last_le finds the neighbour below.
-    tree.put(&mut ctx, &key(5, 7), Some(&val(5)), PutMode::Insert).unwrap();
-    assert_eq!(tree.last_le(&mut ctx, &key(5, 6)).unwrap().unwrap().key, key(1, 1));
-    assert_eq!(tree.last_le(&mut ctx, &key(5, 7)).unwrap().unwrap().key, key(5, 7));
+    tree.put(&mut ctx, &key(5, 7), Some(&val(5)), PutMode::Insert)
+        .unwrap();
+    assert_eq!(
+        tree.last_le(&mut ctx, &key(5, 6)).unwrap().unwrap().key,
+        key(1, 1)
+    );
+    assert_eq!(
+        tree.last_le(&mut ctx, &key(5, 7)).unwrap().unwrap().key,
+        key(5, 7)
+    );
     assert!(tree.last_le(&mut ctx, &key(0, 0)).unwrap().is_none());
 }
 
@@ -441,10 +506,14 @@ fn variable_trees_with_big_values_split_three_ways_and_stay_valid() {
 #[test]
 fn scan_starts_at_the_lower_bound_and_stops() {
     let mut io = MemIo::new();
-    let mut ctx = Ctx { io: &mut io, map: None };
+    let mut ctx = Ctx {
+        io: &mut io,
+        map: None,
+    };
     let mut tree = TreeWriter::create(&mut ctx, omap_config(), BTREE_PHYSICAL | 0x4).unwrap();
     for k in 0..800u64 {
-        tree.put(&mut ctx, &key(k * 2, 0), Some(&val(k)), PutMode::Insert).unwrap();
+        tree.put(&mut ctx, &key(k * 2, 0), Some(&val(k)), PutMode::Insert)
+            .unwrap();
     }
     let mut seen = Vec::new();
     tree.scan(
@@ -463,12 +532,19 @@ fn scan_starts_at_the_lower_bound_and_stops() {
 fn damaged_nodes_are_refused_not_panicked_on() {
     let mut io = MemIo::new();
     let mut tree = {
-        let mut ctx = Ctx { io: &mut io, map: None };
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
         TreeWriter::create(&mut ctx, omap_config(), BTREE_PHYSICAL | 0x4).unwrap()
     };
     for k in 0..300u64 {
-        let mut ctx = Ctx { io: &mut io, map: None };
-        tree.put(&mut ctx, &key(k, 1), Some(&val(k)), PutMode::Insert).unwrap();
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
+        tree.put(&mut ctx, &key(k, 1), Some(&val(k)), PutMode::Insert)
+            .unwrap();
     }
     commit(&mut io, &mut tree);
     let root = tree.root_id();
@@ -482,10 +558,13 @@ fn damaged_nodes_are_refused_not_panicked_on() {
         let at = (rng.next() % BS as u64) as usize;
         let b = io.blocks.get_mut(&p).unwrap();
         b[at] ^= 1 << (rng.next() % 8);
-        if rng.next() % 2 == 0 {
+        if rng.next().is_multiple_of(2) {
             object::seal(b);
         }
-        let mut ctx = Ctx { io: &mut io, map: None };
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: None,
+        };
         if let Ok(mut t) = TreeWriter::open(&mut ctx, omap_config(), root) {
             let _ = t.check(&mut ctx);
             let _ = t.put(&mut ctx, &key(150, 1), Some(&val(1)), PutMode::Upsert);

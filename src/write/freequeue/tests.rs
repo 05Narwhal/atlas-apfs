@@ -2,7 +2,11 @@
 // Copyright (C) 2026 Julian A. Loy.
 
 //! Tests of the free queue trees.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 use std::collections::HashMap;
 
@@ -56,16 +60,31 @@ fn trees_of_every_size_read_back() {
 fn adjacent_runs_of_one_transaction_merge_and_the_node_limit_holds() {
     // 400 one-block runs in a row, all of one transaction, are one run.
     let es: Vec<FreeEntry> = (0..400)
-        .map(|i| FreeEntry { xid: 5, paddr: 2000 + i, count: 1 })
+        .map(|i| FreeEntry {
+            xid: 5,
+            paddr: 2000 + i,
+            count: 1,
+        })
         .collect();
     let b = make(&es, 1).unwrap();
     assert_eq!((b.keys, b.nodes), (1, 1));
     let st = store(&b);
     let got = read(BS, 4242, 1, &|oid| st.get(&oid).cloned()).unwrap();
-    assert_eq!(got, vec![FreeEntry { xid: 5, paddr: 2000, count: 400 }]);
+    assert_eq!(
+        got,
+        vec![FreeEntry {
+            xid: 5,
+            paddr: 2000,
+            count: 400
+        }]
+    );
     // Different transactions do not merge.
     let es: Vec<FreeEntry> = (0..400)
-        .map(|i| FreeEntry { xid: 5 + i, paddr: 2000 + i, count: 1 })
+        .map(|i| FreeEntry {
+            xid: 5 + i,
+            paddr: 2000 + i,
+            count: 1,
+        })
         .collect();
     assert!(matches!(make(&es, 1), Err(Error::NoSpace { .. })));
     assert!(make(&es, 100).is_ok());
@@ -86,7 +105,7 @@ fn hostile_trees_are_refused() {
         let oid = oids[(rng.next() % oids.len() as u64) as usize];
         let blk = st.get_mut(&oid).unwrap();
         blk[(rng.next() % BS as u64) as usize] ^= 1 << (rng.next() % 8);
-        if rng.next() % 2 == 0 {
+        if rng.next().is_multiple_of(2) {
             object::seal(blk);
         }
         // Any answer but a panic, and never an unbounded walk.
@@ -95,6 +114,11 @@ fn hostile_trees_are_refused() {
     // A node that points at itself, a missing child, a node over the limit.
     let st = good.clone();
     assert!(read(BS, 4242, 2, &|o| st.get(&o).cloned()).is_err());
-    assert!(read(BS, 4242, 100, &|o| (o != 5001).then(|| st.get(&o).cloned()).flatten()).is_err());
+    assert!(
+        read(BS, 4242, 100, &|o| (o != 5001)
+            .then(|| st.get(&o).cloned())
+            .flatten())
+        .is_err()
+    );
     assert!(read(BS, 9999, 100, &|o| st.get(&o).cloned()).is_err());
 }

@@ -2,7 +2,11 @@
 // Copyright (C) 2026 Julian A. Loy.
 
 //! Tests of the object map writer.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 
 use std::cmp::Ordering;
 
@@ -24,7 +28,9 @@ fn reader_lookup(io: &MemIo, paddr: u64, oid: u64, xid: u64) -> Option<(u64, u64
     }
     let blocks = crate::test_container::Built::blocks_over(image);
     let omap = crate::omap::Omap::open(&blocks, paddr).unwrap();
-    omap.lookup(&blocks, oid, xid).unwrap().map(|m| (m.paddr, m.xid))
+    omap.lookup(&blocks, oid, xid)
+        .unwrap()
+        .map(|m| (m.paddr, m.xid))
 }
 
 fn at(omap: &mut OmapWriter, io: &mut MemIo, oid: u64, xid: u64) -> Option<(u64, u64)> {
@@ -159,7 +165,7 @@ fn many_objects_over_many_transactions_match_a_model() {
             let oid = 1000 + rng.next() % 400;
             let hist = model.entry(oid).or_default();
             let live = matches!(hist.last(), Some((_, Some(_))));
-            if live && rng.next() % 4 == 0 {
+            if live && rng.next().is_multiple_of(4) {
                 omap.unmap(&mut io, oid).unwrap();
                 // The model of the rule: the newest entry goes unless the
                 // snapshot reaches it; then a tombstone covers what remains.
@@ -170,7 +176,7 @@ fn many_objects_over_many_transactions_match_a_model() {
                 if !hist.is_empty() {
                     hist.push((io.xid, None));
                 } else if x <= snap {
-                    unreachable!();
+                    panic!("a deleted entry with no history");
                 }
             } else {
                 let p = io.alloc().unwrap();
@@ -197,7 +203,11 @@ fn many_objects_over_many_transactions_match_a_model() {
                     .rev()
                     .find(|(x, _)| *x <= xid)
                     .and_then(|(x, p)| p.map(|p| (p, *x)));
-                assert_eq!(at(&mut omap, &mut io, *oid, xid), want, "oid {oid} at {xid}");
+                assert_eq!(
+                    at(&mut omap, &mut io, *oid, xid),
+                    want,
+                    "oid {oid} at {xid}"
+                );
             }
         }
         io.next_transaction();
@@ -228,7 +238,10 @@ fn a_virtual_tree_over_the_object_map_round_trips_through_the_reader() {
     let mut io = MemIo::new();
     let mut omap = OmapWriter::create(&mut io, 0).unwrap();
     let mut tree = {
-        let mut ctx = Ctx { io: &mut io, map: Some(&mut omap) };
+        let mut ctx = Ctx {
+            io: &mut io,
+            map: Some(&mut omap),
+        };
         TreeWriter::create(&mut ctx, fs_config(), 0x4).unwrap()
     };
     let mut rng = Rng(3);
@@ -236,8 +249,11 @@ fn a_virtual_tree_over_the_object_map_round_trips_through_the_reader() {
     for tx in 0..5u64 {
         for _ in 0..500 {
             let k = format!("name-{:04}", rng.next() % 900).into_bytes();
-            let mut ctx = Ctx { io: &mut io, map: Some(&mut omap) };
-            if rng.next() % 3 == 0 {
+            let mut ctx = Ctx {
+                io: &mut io,
+                map: Some(&mut omap),
+            };
+            if rng.next().is_multiple_of(3) {
                 tree.remove(&mut ctx, &k).unwrap();
                 want.remove(&k);
             } else {
@@ -247,7 +263,10 @@ fn a_virtual_tree_over_the_object_map_round_trips_through_the_reader() {
             }
         }
         {
-            let mut ctx = Ctx { io: &mut io, map: Some(&mut omap) };
+            let mut ctx = Ctx {
+                io: &mut io,
+                map: Some(&mut omap),
+            };
             tree.check(&mut ctx).unwrap();
         }
         let w = tree.flush(&io).unwrap();
@@ -266,7 +285,11 @@ fn a_virtual_tree_over_the_object_map_round_trips_through_the_reader() {
         let blocks = crate::test_container::Built::blocks_over(image);
         let ro = Arc::new(crate::omap::Omap::open(&blocks, omap.paddr()).unwrap());
         let xid = io.xid;
-        let root_paddr = ro.lookup(&blocks, tree.root_id(), xid).unwrap().unwrap().paddr;
+        let root_paddr = ro
+            .lookup(&blocks, tree.root_id(), xid)
+            .unwrap()
+            .unwrap()
+            .paddr;
         let rt = crate::btree::Tree::open(
             &blocks,
             crate::btree::TreeSpec {
@@ -376,9 +399,9 @@ mod real {
         }
     }
 
-    /// The file-system tree orders by object id, then record type, then the
-    /// rest of the key; the first record is replaced by itself, so the order
-    /// of the keys met on the way down is all that matters here.
+    /// The file-system tree orders by object id, then record type, then (for
+    /// directory records) the name hash as a number and the name; A4 writes the
+    /// real comparator, this one serves the records of a mkapfs volume.
     fn fs_config_real() -> Config {
         let mut cfg = super::fs_config();
         cfg.cmp = Arc::new(|a: &[u8], b: &[u8]| {
@@ -386,7 +409,8 @@ mod real {
                 let v = le_u64(x, 0).unwrap_or(0);
                 (v & 0x0FFF_FFFF_FFFF_FFFF, v >> 60)
             };
-            h(a).cmp(&h(b)).then_with(|| a.get(8..).cmp(&b.get(8..)))
+            let t = |x: &[u8]| (le_u32(x, 8).unwrap_or(0), x.get(12..).map(<[u8]>::to_vec));
+            h(a).cmp(&h(b)).then_with(|| t(a).cmp(&t(b)))
         });
         cfg
     }
@@ -433,10 +457,16 @@ mod real {
                 let sb = ApfsSuperblock::parse(&vol_block, vol_paddr, 1).unwrap();
                 let mut vomap = OmapWriter::open(&mut io, sb.omap_oid).unwrap();
                 let mut tree = {
-                    let mut ctx = Ctx { io: &mut io, map: Some(&mut vomap) };
+                    let mut ctx = Ctx {
+                        io: &mut io,
+                        map: Some(&mut vomap),
+                    };
                     TreeWriter::open(&mut ctx, fs_config_real(), sb.root_tree_oid).unwrap()
                 };
-                let mut ctx = Ctx { io: &mut io, map: Some(&mut vomap) };
+                let mut ctx = Ctx {
+                    io: &mut io,
+                    map: Some(&mut vomap),
+                };
                 let mut first = None;
                 tree.scan(&mut ctx, &mut |_| Ordering::Greater, &mut |r| {
                     first = Some(r.clone());
@@ -444,7 +474,8 @@ mod real {
                 })
                 .unwrap();
                 let r = first.unwrap();
-                tree.put(&mut ctx, &r.key, r.val.as_deref(), PutMode::Replace).unwrap();
+                tree.put(&mut ctx, &r.key, r.val.as_deref(), PutMode::Replace)
+                    .unwrap();
                 tree.check(&mut ctx).unwrap();
                 writes.extend(tree.flush(&*ctx.io).unwrap());
                 writes.extend(vomap.flush(&mut io).unwrap());
@@ -454,10 +485,18 @@ mod real {
             // The volume superblock moves to a new block (same content, or the new omap).
             let new_vol = io.alloc().unwrap();
             comap.remap(&mut io, vol_oid, new_vol).unwrap();
-            writes.push(BlockWrite { paddr: new_vol, data: vol_block });
+            writes.push(BlockWrite {
+                paddr: new_vol,
+                data: vol_block,
+            });
             if scenario >= 1 {
                 for i in 0..400u64 {
-                    let e = Entry { xid: 1, flags: OMAP_VAL_DELETED, size: 0, paddr: 0 };
+                    let e = Entry {
+                        xid: 1,
+                        flags: OMAP_VAL_DELETED,
+                        size: 0,
+                        paddr: 0,
+                    };
                     comap.put(&mut io, 9000 + i, 1, e, PutMode::Insert).unwrap();
                 }
             }
@@ -469,7 +508,11 @@ mod real {
             comap.check(&mut io).unwrap();
             writes.extend(comap.flush(&mut io).unwrap());
             let plan = io.sm.commit(1).unwrap();
-            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&dst).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&dst)
+                .unwrap();
             write_blocks(&mut f, &writes);
             write_blocks(&mut f, &plan.writes);
             f.seek(SeekFrom::Start(m.paddr * BS as u64)).unwrap();

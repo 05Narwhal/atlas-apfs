@@ -721,7 +721,9 @@ fn real_mkapfs_commit_for_apfsck() {
 }
 
 /// Every (transaction, block) a queue holds, as a set.
-fn queued_blocks(sm: &SpacemanWriter) -> (BTreeSet<(u64, u64)>, BTreeSet<(u64, u64)>) {
+type Blocks2 = (BTreeSet<(u64, u64)>, BTreeSet<(u64, u64)>);
+
+fn queued_blocks(sm: &SpacemanWriter) -> Blocks2 {
     let (main, ip) = sm.queued();
     let expand = |v: Vec<FreeEntry>| {
         v.iter()
@@ -750,12 +752,21 @@ fn the_queues_survive_every_commit_through_their_trees() {
         for e in prev.iter().filter(|e| e.paddr % 2 == 0) {
             sm.free(&b, e.paddr, e.count).unwrap();
         }
-        let plan = sm.commit_with(x, &mut || None).unwrap_or_else(|e| panic!("tx {x}: {e:?}"));
-        img.apply(&plan);
-        let objects: HashMap<u64, Vec<u8>> =
-            plan.queues.iter().map(|o| (o.oid, o.data.clone())).collect();
-        let again = SpacemanWriter::load_with(plan.spaceman.clone(), &b, Some(&|o| objects.get(&o).cloned()))
+        let plan = sm
+            .commit_with(x, &mut || None)
             .unwrap_or_else(|e| panic!("tx {x}: {e:?}"));
+        img.apply(&plan);
+        let objects: HashMap<u64, Vec<u8>> = plan
+            .queues
+            .iter()
+            .map(|o| (o.oid, o.data.clone()))
+            .collect();
+        let again = SpacemanWriter::load_with(
+            plan.spaceman.clone(),
+            &b,
+            Some(&|o| objects.get(&o).cloned()),
+        )
+        .unwrap_or_else(|e| panic!("tx {x}: {e:?}"));
         assert_eq!(queued_blocks(&again), queued_blocks(&sm), "tx {x}");
         let (m, i) = queued_blocks(&sm);
         seen_main |= !m.is_empty();
@@ -780,9 +791,17 @@ fn a_hostile_queue_is_refused_not_trusted() {
     sm.free(&b, e.paddr, 8).unwrap();
     let plan = sm.commit(3).unwrap();
     img.apply(&plan);
-    let good: HashMap<u64, Vec<u8>> = plan.queues.iter().map(|o| (o.oid, o.data.clone())).collect();
+    let good: HashMap<u64, Vec<u8>> = plan
+        .queues
+        .iter()
+        .map(|o| (o.oid, o.data.clone()))
+        .collect();
     let tries = |objects: &HashMap<u64, Vec<u8>>| {
-        SpacemanWriter::load_with(plan.spaceman.clone(), &b, Some(&|o| objects.get(&o).cloned()))
+        SpacemanWriter::load_with(
+            plan.spaceman.clone(),
+            &b,
+            Some(&|o| objects.get(&o).cloned()),
+        )
     };
     tries(&good).unwrap();
     // A queue tree missing from the checkpoint map.
@@ -793,17 +812,25 @@ fn a_hostile_queue_is_refused_not_trusted() {
     let mut rng = crate::write::btree::tests::Rng(21);
     for _ in 0..300 {
         let mut o = good.clone();
-        let oid = if rng.next() % 2 == 0 { 7000 } else { 7001 };
+        let oid = if rng.next().is_multiple_of(2) {
+            7000
+        } else {
+            7001
+        };
         let blk = o.get_mut(&oid).unwrap();
         blk[(rng.next() % 4096) as usize] ^= 1 << (rng.next() % 8);
-        if rng.next() % 2 == 0 {
+        if rng.next().is_multiple_of(2) {
             object::seal(blk);
         }
         let _ = tries(&o);
     }
     // A queued run outside the container, one that overlaps another.
     let bad_run = |paddr: u64, count: u64| {
-        let es = [FreeEntry { xid: 3, paddr, count }];
+        let es = [FreeEntry {
+            xid: 3,
+            paddr,
+            count,
+        }];
         let built = crate::write::freequeue::build(4096, 7001, 3, &es, 8, &mut || None).unwrap();
         let mut o = good.clone();
         o.insert(7001, built.objects[0].data.clone());

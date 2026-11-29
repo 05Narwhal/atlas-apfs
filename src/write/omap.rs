@@ -151,7 +151,10 @@ impl OmapWriter {
     pub fn create(io: &mut dyn BlockIo, newest_snap: u64) -> Result<Self> {
         let block_size = io.block_size() as u32;
         let tree = {
-            let mut ctx = Ctx { io: &mut *io, map: None };
+            let mut ctx = Ctx {
+                io: &mut *io,
+                map: None,
+            };
             TreeWriter::create(&mut ctx, tree_config(), 0x4 | 0x10)?
         };
         let paddr = io.alloc()?;
@@ -231,7 +234,14 @@ impl OmapWriter {
         }
     }
 
-    fn put(&mut self, io: &mut dyn BlockIo, oid: u64, xid: u64, e: Entry, mode: PutMode) -> Result<()> {
+    fn put(
+        &mut self,
+        io: &mut dyn BlockIo,
+        oid: u64,
+        xid: u64,
+        e: Entry,
+        mode: PutMode,
+    ) -> Result<()> {
         let mut ctx = Ctx { io, map: None };
         self.tree.put(
             &mut ctx,
@@ -249,7 +259,12 @@ impl OmapWriter {
     }
 
     /// Where `oid` is as of `max_xid`, as the reader resolves it.
-    pub fn lookup(&mut self, io: &mut dyn BlockIo, oid: u64, max_xid: u64) -> Result<Option<Mapping>> {
+    pub fn lookup(
+        &mut self,
+        io: &mut dyn BlockIo,
+        oid: u64,
+        max_xid: u64,
+    ) -> Result<Option<Mapping>> {
         Ok(self
             .entry_le(io, oid, max_xid)?
             .filter(|e| !e.deleted())
@@ -370,15 +385,13 @@ impl OmapWriter {
 impl VirtualMap for OmapWriter {
     fn resolve(&mut self, io: &mut dyn BlockIo, oid: u64) -> Result<u64> {
         let xid = io.xid();
-        self.lookup(io, oid, xid)?
-            .map(|m| m.paddr)
-            .ok_or_else(|| {
-                Error::Corrupt(Corruption::new(
-                    STRUCTURE,
-                    Location::Object(oid),
-                    CorruptKind::Other("virtual object is not in the object map"),
-                ))
-            })
+        self.lookup(io, oid, xid)?.map(|m| m.paddr).ok_or_else(|| {
+            Error::Corrupt(Corruption::new(
+                STRUCTURE,
+                Location::Object(oid),
+                CorruptKind::Other("virtual object is not in the object map"),
+            ))
+        })
     }
 
     fn remap(&mut self, io: &mut dyn BlockIo, oid: u64, paddr: u64) -> Result<()> {

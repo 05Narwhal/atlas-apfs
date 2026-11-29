@@ -491,7 +491,11 @@ impl SpacemanWriter {
                         return Err(SpaceError::Damaged("pool queue entry outside the pool"));
                     }
                     for p in e.paddr..e.paddr + e.count {
-                        ip_queue.push(FreeEntry { xid: e.xid, paddr: p, count: 1 });
+                        ip_queue.push(FreeEntry {
+                            xid: e.xid,
+                            paddr: p,
+                            count: 1,
+                        });
                     }
                 } else {
                     if end.is_none_or(|x| x > block_count) {
