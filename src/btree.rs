@@ -28,18 +28,18 @@ const NODE_CACHE_BYTES: usize = 64 << 20;
 const SHARDS: usize = 16;
 
 /// Node flag: the root.
-const BTNODE_ROOT: u16 = 0x1;
+pub(crate) const BTNODE_ROOT: u16 = 0x1;
 /// Node flag: a leaf.
-const BTNODE_LEAF: u16 = 0x2;
+pub(crate) const BTNODE_LEAF: u16 = 0x2;
 /// Node flag: fixed-size keys and values.
-const BTNODE_FIXED: u16 = 0x4;
+pub(crate) const BTNODE_FIXED: u16 = 0x4;
 /// Tree info flag: child ids are block addresses.
-const BTREE_PHYSICAL: u32 = 0x10;
+pub(crate) const BTREE_PHYSICAL: u32 = 0x10;
 /// Tree info flag: children are ephemeral objects.
-const BTREE_EPHEMERAL: u32 = 0x8;
+pub(crate) const BTREE_EPHEMERAL: u32 = 0x8;
 
 /// Start of the table of contents, after the node header.
-const NODE_HEADER_END: usize = 56;
+pub(crate) const NODE_HEADER_END: usize = 56;
 /// Size of the tree info at the end of a root node.
 pub(crate) const INFO_LEN: usize = 40;
 /// A fixed tree's value offset meaning "no value".
@@ -73,6 +73,10 @@ pub(crate) struct TreeInfo {
     pub key_size: u32,
     /// `bt_val_size` (fixed trees).
     pub value_size: u32,
+    /// `bt_longest_key`.
+    pub longest_key: u32,
+    /// `bt_longest_val`.
+    pub longest_value: u32,
     /// `bt_key_count`.
     pub key_count: u64,
     /// `bt_node_count`.
@@ -86,6 +90,8 @@ impl TreeInfo {
             node_size: le_u32(b, 4)?,
             key_size: le_u32(b, 8)?,
             value_size: le_u32(b, 12)?,
+            longest_key: le_u32(b, 16)?,
+            longest_value: le_u32(b, 20)?,
             key_count: le_u64(b, 24)?,
             node_count: le_u64(b, 32)?,
         })
