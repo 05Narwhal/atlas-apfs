@@ -149,9 +149,10 @@ fn merged(entries: &[FreeEntry]) -> Vec<FreeEntry> {
     out
 }
 
-/// Keys a tree of `entries` has: the runs left after merging.
-pub(crate) fn key_count(entries: &[FreeEntry]) -> u64 {
-    merged(entries).len() as u64
+/// `sfq_count`: the blocks the queue holds, not its keys (measured: `apfsck`
+/// answers "wrong block count" to a count of keys).
+pub(crate) fn block_count(entries: &[FreeEntry]) -> u64 {
+    entries.iter().map(|e| e.count).sum()
 }
 
 /// What [`build`] says of the tree it made.
@@ -226,7 +227,7 @@ pub(crate) fn build(
         node_count: nodes,
     };
     let keys = recs.len() as u64;
-    if node_size(LAYOUT, false, &recs, true) <= bs {
+    if node_size(LAYOUT, bs, false, true, &recs, true) <= bs {
         if node_limit < 1 {
             return Err(full(1));
         }
@@ -243,7 +244,7 @@ pub(crate) fn build(
     let mut cur: Vec<Rec> = Vec::new();
     for r in recs {
         cur.push(r);
-        if node_size(LAYOUT, false, &cur, false) > bs {
+        if node_size(LAYOUT, bs, false, true, &cur, false) > bs {
             let spill = cur.pop();
             leaves.push(std::mem::take(&mut cur));
             cur.extend(spill);
@@ -269,7 +270,7 @@ pub(crate) fn build(
         });
         leaf_objects.push(EphObject { oid, data });
     }
-    if node_size(LAYOUT, false, &index, true) > bs {
+    if node_size(LAYOUT, bs, false, false, &index, true) > bs {
         return Err(Error::unsupported("a free queue of more than two levels"));
     }
     let data = encode_node(&shape(bs, xid, 1, root, Some(&i), TYPE_BTREE), &index)?;

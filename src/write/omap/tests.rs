@@ -292,3 +292,195 @@ fn a_virtual_tree_over_the_object_map_round_trips_through_the_reader() {
         io.next_transaction();
     }
 }
+
+// ---- apfsck oracle (ignored: needs mkapfs images and WSL's apfsck) ---------
+
+mod real {
+    use std::io::{Seek, SeekFrom, Write};
+
+    use super::*;
+    use crate::container::Container;
+    use crate::volume::ApfsSuperblock;
+    use crate::write::spaceman::{SpaceError, SpacemanWriter};
+    use atlas_fs_core::io::file::FileSource;
+
+    fn se(e: SpaceError) -> Error {
+        match e {
+            SpaceError::Fs(e) => e,
+            other => Error::unsupported(format!("{other:?}")),
+        }
+    }
+
+    /// The test transaction: reads the image, allocates from the space manager.
+    struct FileIo {
+        c: Arc<Container>,
+        sm: SpacemanWriter,
+        next_oid: u64,
+    }
+
+    impl BlockIo for FileIo {
+        fn block_size(&self) -> usize {
+            BS
+        }
+        fn xid(&self) -> u64 {
+            1
+        }
+        fn read(&mut self, paddr: u64) -> Result<Vec<u8>> {
+            self.c.blocks.block(paddr)
+        }
+        fn alloc(&mut self) -> Result<u64> {
+            Ok(self.sm.alloc(&self.c.blocks, 1, 1).map_err(se)?[0].paddr)
+        }
+        fn free(&mut self, paddr: u64) -> Result<()> {
+            self.sm.free(&self.c.blocks, paddr, 1).map_err(se)
+        }
+        fn new_oid(&mut self) -> Result<u64> {
+            self.next_oid += 1;
+            Ok(self.next_oid - 1)
+        }
+    }
+
+    fn write_blocks(f: &mut std::fs::File, writes: &[BlockWrite]) {
+        for w in writes {
+            f.seek(SeekFrom::Start(w.paddr * BS as u64)).unwrap();
+            f.write_all(&w.data).unwrap();
+        }
+    }
+
+    /// Sets the container omap and the next oid in every container superblock.
+    fn patch_superblocks(f: &mut std::fs::File, omap_oid: u64, next_oid: u64) {
+        use std::io::Read;
+        let mut b0 = vec![0u8; BS];
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.read_exact(&mut b0).unwrap();
+        let base = le_u64(&b0, 112).unwrap();
+        let blocks = le_u32(&b0, 104).unwrap() & 0x7fff_ffff;
+        let mut at = vec![0u64];
+        for i in 0..u64::from(blocks) {
+            let mut b = vec![0u8; BS];
+            f.seek(SeekFrom::Start((base + i) * BS as u64)).unwrap();
+            f.read_exact(&mut b).unwrap();
+            if le_u32(&b, 24).unwrap() & 0xFFFF == 1 && le_u32(&b, 32) == Some(0x4253_584E) {
+                at.push(base + i);
+            }
+        }
+        for p in at {
+            let mut b = vec![0u8; BS];
+            f.seek(SeekFrom::Start(p * BS as u64)).unwrap();
+            f.read_exact(&mut b).unwrap();
+            b[160..168].copy_from_slice(&omap_oid.to_le_bytes());
+            b[88..96].copy_from_slice(&next_oid.to_le_bytes());
+            object::seal(&mut b);
+            f.seek(SeekFrom::Start(p * BS as u64)).unwrap();
+            f.write_all(&b).unwrap();
+        }
+    }
+
+    /// The file-system tree orders by object id, then record type, then the
+    /// rest of the key; the first record is replaced by itself, so the order
+    /// of the keys met on the way down is all that matters here.
+    fn fs_config_real() -> Config {
+        let mut cfg = super::fs_config();
+        cfg.cmp = Arc::new(|a: &[u8], b: &[u8]| {
+            let h = |x: &[u8]| {
+                let v = le_u64(x, 0).unwrap_or(0);
+                (v & 0x0FFF_FFFF_FFFF_FFFF, v >> 60)
+            };
+            h(a).cmp(&h(b)).then_with(|| a.get(8..).cmp(&b.get(8..)))
+        });
+        cfg
+    }
+
+    #[test]
+    #[ignore = "needs s64M.img from mkapfs and WSL's apfsck (A2 measurements)"]
+    fn real_mkapfs_trees_for_apfsck() {
+        let dir = std::env::var("ATLAS_APFS_IMAGES").expect("ATLAS_APFS_IMAGES");
+        let out = std::env::var("ATLAS_APFS_OUT").expect("ATLAS_APFS_OUT");
+        let src = std::path::Path::new(&dir).join("s64M.img");
+        for (name, scenario) in [
+            ("a2-omap.img", 0),
+            ("a2-omap-many.img", 1),
+            ("a2-omap-sparse.img", 2),
+            ("a2-fstree.img", 3),
+        ] {
+            let dst = std::path::Path::new(&out).join(name);
+            std::fs::copy(&src, &dst).unwrap();
+            let c = Container::open(Arc::new(FileSource::open(&dst).unwrap())).unwrap();
+            let m = *c.ephemeral(c.superblock.spaceman_oid).unwrap();
+            let mut raw = vec![0u8; m.size as usize];
+            c.blocks.read(m.paddr, &mut raw).unwrap();
+            let fetch = |oid: u64| {
+                let m = c.ephemeral(oid)?;
+                c.blocks.block(m.paddr).ok()
+            };
+            let sm = SpacemanWriter::load_with(raw, &c.blocks, Some(&fetch)).unwrap();
+            let mut b0 = vec![0u8; BS];
+            c.blocks.read(0, &mut b0).unwrap();
+            let next_oid = le_u64(&b0, 88).unwrap();
+            let mut io = FileIo {
+                c: Arc::clone(&c),
+                sm,
+                next_oid,
+            };
+            io.sm.begin(1);
+            let mut comap = OmapWriter::open(&mut io, c.superblock.omap_oid).unwrap();
+            let vol_oid = c.superblock.fs_oids[0];
+            let vol_paddr = c.omap.lookup(&c.blocks, vol_oid, 1).unwrap().unwrap().paddr;
+            let mut vol_block = c.blocks.block(vol_paddr).unwrap();
+            let mut writes = Vec::new();
+            if scenario == 3 {
+                // Copy-on-write the file-system tree through the volume's own object map.
+                let sb = ApfsSuperblock::parse(&vol_block, vol_paddr, 1).unwrap();
+                let mut vomap = OmapWriter::open(&mut io, sb.omap_oid).unwrap();
+                let mut tree = {
+                    let mut ctx = Ctx { io: &mut io, map: Some(&mut vomap) };
+                    TreeWriter::open(&mut ctx, fs_config_real(), sb.root_tree_oid).unwrap()
+                };
+                let mut ctx = Ctx { io: &mut io, map: Some(&mut vomap) };
+                let mut first = None;
+                tree.scan(&mut ctx, &mut |_| Ordering::Greater, &mut |r| {
+                    first = Some(r.clone());
+                    Ok(false)
+                })
+                .unwrap();
+                let r = first.unwrap();
+                tree.put(&mut ctx, &r.key, r.val.as_deref(), PutMode::Replace).unwrap();
+                tree.check(&mut ctx).unwrap();
+                writes.extend(tree.flush(&*ctx.io).unwrap());
+                writes.extend(vomap.flush(&mut io).unwrap());
+                vol_block[128..136].copy_from_slice(&vomap.paddr().to_le_bytes());
+                object::seal(&mut vol_block);
+            }
+            // The volume superblock moves to a new block (same content, or the new omap).
+            let new_vol = io.alloc().unwrap();
+            comap.remap(&mut io, vol_oid, new_vol).unwrap();
+            writes.push(BlockWrite { paddr: new_vol, data: vol_block });
+            if scenario >= 1 {
+                for i in 0..400u64 {
+                    let e = Entry { xid: 1, flags: OMAP_VAL_DELETED, size: 0, paddr: 0 };
+                    comap.put(&mut io, 9000 + i, 1, e, PutMode::Insert).unwrap();
+                }
+            }
+            if scenario == 2 {
+                for i in (0..400u64).step_by(2) {
+                    comap.drop_entry(&mut io, 9000 + i, 1).unwrap();
+                }
+            }
+            comap.check(&mut io).unwrap();
+            writes.extend(comap.flush(&mut io).unwrap());
+            let plan = io.sm.commit(1).unwrap();
+            let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&dst).unwrap();
+            write_blocks(&mut f, &writes);
+            write_blocks(&mut f, &plan.writes);
+            f.seek(SeekFrom::Start(m.paddr * BS as u64)).unwrap();
+            f.write_all(&plan.spaceman).unwrap();
+            for o in &plan.queues {
+                let at = c.ephemeral(o.oid).expect("queue root is mapped").paddr;
+                f.seek(SeekFrom::Start(at * BS as u64)).unwrap();
+                f.write_all(&o.data).unwrap();
+            }
+            patch_superblocks(&mut f, comap.paddr(), io.next_oid);
+            f.sync_all().unwrap();
+        }
+    }
+}

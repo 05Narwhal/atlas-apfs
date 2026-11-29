@@ -992,16 +992,14 @@ impl SpacemanWriter {
         for (i, a) in first_level.iter().enumerate() {
             put64(&mut r, self.addr_offset + i * 8, *a);
         }
-        // The queue trees are written by the B-tree writer (A2); the counts
-        // here are unmerged runs, what the tree holds once it is (`sfq_count`
-        // as Apple counts it is unmeasured).
+        // `sfq_count` is the number of blocks queued (measured with `apfsck`).
         let ip = (
-            freequeue::key_count(&self.ip_queue),
+            freequeue::block_count(&self.ip_queue),
             self.ip_queue.iter().map(|e| e.xid).min(),
         );
         let main_runs: Vec<FreeEntry> = self.main_queue.values().copied().collect();
         let main = (
-            freequeue::key_count(&main_runs),
+            freequeue::block_count(&main_runs),
             main_runs.iter().map(|e| e.xid).min(),
         );
         for (i, (n, oldest)) in [ip, main].into_iter().enumerate() {

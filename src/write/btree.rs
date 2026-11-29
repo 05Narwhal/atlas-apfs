@@ -506,27 +506,23 @@ impl TreeWriter {
         }
     }
 
-    fn toc_len(&self, n: usize) -> usize {
-        n.next_multiple_of(TOC_STEP) * self.entry_size()
-    }
-
     fn rec_bytes(&self, r: &Rec) -> usize {
         self.slot(r.key.len()) + self.slot(r.val.as_ref().map_or(0, Vec::len))
     }
 
     /// Bytes a node of these records takes in a block.
-    fn size_of(&self, recs: &[Rec], root: bool) -> usize {
-        node_size(self.cfg.layout, self.nonaligned(), recs, root)
+    fn size_of(&self, recs: &[Rec], leaf: bool, root: bool) -> usize {
+        node_size(self.cfg.layout, self.bs, self.nonaligned(), leaf, recs, root)
     }
 
-    fn fits(&self, recs: &[Rec], root: bool) -> bool {
-        self.size_of(recs, root) <= self.bs
+    fn fits(&self, recs: &[Rec], leaf: bool, root: bool) -> bool {
+        self.size_of(recs, leaf, root) <= self.bs
     }
 
     /// Splits records into pieces that each fit a non-root node, at byte
     /// midpoints, recursively.
-    fn pieces(&self, mut recs: Vec<Rec>) -> Vec<Vec<Rec>> {
-        if recs.len() < 2 || self.fits(&recs, false) {
+    fn pieces(&self, mut recs: Vec<Rec>, leaf: bool) -> Vec<Vec<Rec>> {
+        if recs.len() < 2 || self.fits(&recs, leaf, false) {
             return vec![recs];
         }
         let total: usize = recs.iter().map(|r| self.rec_bytes(r) + 8).sum();
@@ -542,8 +538,8 @@ impl TreeWriter {
             }
         }
         let right = recs.split_off(cut);
-        let mut out = self.pieces(recs);
-        out.extend(self.pieces(right));
+        let mut out = self.pieces(recs, leaf);
+        out.extend(self.pieces(right, leaf));
         out
     }
 
@@ -764,11 +760,11 @@ impl TreeWriter {
                 i -= 1;
                 continue;
             }
-            let fits = self.fits(&self.nodes[&id].recs, false);
+            let fits = self.fits(&self.nodes[&id].recs, self.nodes[&id].level == 0, false);
             if !fits {
                 let level = self.nodes[&id].level;
                 let recs = std::mem::take(&mut self.node(id)?.recs);
-                let mut pieces = self.pieces(recs).into_iter();
+                let mut pieces = self.pieces(recs, level == 0).into_iter();
                 let first = pieces.next().unwrap_or_default();
                 let first_key = first[0].key.clone();
                 let n = self.node(id)?;
@@ -819,7 +815,7 @@ impl TreeWriter {
                 let child = child_id(&self.nodes[&root].recs[0])
                     .ok_or_else(|| corrupt(self.cfg.structure, root, "index entry"))?;
                 self.load(ctx, child, level - 1)?;
-                if self.fits(&self.nodes[&child].recs, true) {
+                if self.fits(&self.nodes[&child].recs, level == 1, true) {
                     let (clevel, recs) = {
                         let c = self.node(child)?;
                         (c.level, std::mem::take(&mut c.recs))
@@ -832,13 +828,13 @@ impl TreeWriter {
                     continue;
                 }
             }
-            if !self.fits(&self.nodes[&root].recs, true) {
+            if !self.fits(&self.nodes[&root].recs, level == 0, true) {
                 if level + 1 > MAX_LEVEL {
                     return Err(Error::unsupported("a tree deeper than the format allows"));
                 }
                 let recs = std::mem::take(&mut self.node(root)?.recs);
                 let mut entries = Vec::new();
-                for piece in self.pieces(recs) {
+                for piece in self.pieces(recs, level == 0) {
                     let key = piece[0].key.clone();
                     let nid = self.new_node(ctx, level, piece)?;
                     entries.push(index_rec(key, nid));
@@ -940,7 +936,7 @@ impl TreeWriter {
         if recs.is_empty() && !root {
             return Err(corrupt(st, id, "an empty node"));
         }
-        if !self.fits(&recs, root) {
+        if !self.fits(&recs, level == 0, root) {
             return Err(corrupt(st, id, "a node over its size"));
         }
         if let (Some(pk), Some(first)) = (parent_key, recs.first())
@@ -986,23 +982,44 @@ pub(crate) struct NodeShape<'a> {
     pub structure: &'static str,
 }
 
+/// Bytes of the table of contents of a node with `count` records. A fixed
+/// tree reserves room for as many entries as the node could ever hold
+/// (rounded up to the increment): measured on `mkapfs` trees, 112 entries
+/// for 16-byte keys and values and 144 for a free queue's 16 and 8 at 4 KiB.
+/// A variable tree's table grows in steps of the increment.
+pub(crate) fn toc_bytes(layout: Layout, bs: usize, leaf: bool, count: usize) -> usize {
+    match layout {
+        Layout::Fixed { key, value } => {
+            // An index node's values are 8-byte child ids.
+            let value = if leaf { usize::from(value) } else { CHILD_LEN };
+            let per = 4 + usize::from(key) + value;
+            ((bs - NODE_HEADER_END - INFO_LEN) / per).next_multiple_of(TOC_STEP) * 4
+        }
+        Layout::Variable => count.next_multiple_of(TOC_STEP) * 8,
+    }
+}
+
 /// Bytes a node with these records takes (table of contents, keys, values,
 /// header, and the tree info of a root).
-pub(crate) fn node_size(layout: Layout, nonaligned: bool, recs: &[Rec], root: bool) -> usize {
+pub(crate) fn node_size(
+    layout: Layout,
+    bs: usize,
+    nonaligned: bool,
+    leaf: bool,
+    recs: &[Rec],
+    root: bool,
+) -> usize {
     let slot = |n: usize| if nonaligned { n } else { n.next_multiple_of(8) };
-    let entry = match layout {
-        Layout::Fixed { .. } => 4,
-        Layout::Variable => 8,
-    };
     let body: usize = recs
         .iter()
         .map(|r| slot(r.key.len()) + slot(r.val.as_ref().map_or(0, Vec::len)))
         .sum();
-    let toc = if recs.is_empty() {
-        0
-    } else {
-        recs.len().next_multiple_of(TOC_STEP) * entry
-    };
+    let toc = toc_bytes(layout, bs, leaf, recs.len());
+    // A fixed table holds only so many entries.
+    let overfull = matches!(layout, Layout::Fixed { .. }) && recs.len() * 4 > toc;
+    if overfull {
+        return usize::MAX;
+    }
     NODE_HEADER_END + toc + body + if root { INFO_LEN } else { 0 }
 }
 
@@ -1014,11 +1031,10 @@ pub(crate) fn encode_node(shape: &NodeShape<'_>, recs: &[Rec]) -> Result<Vec<u8>
     let fixed = matches!(shape.layout, Layout::Fixed { .. });
     let entry = if fixed { 4 } else { 8 };
     let count = recs.len();
-    let toc_len = if count == 0 {
-        0
-    } else {
-        count.next_multiple_of(TOC_STEP) * entry
-    };
+    let toc_len = toc_bytes(shape.layout, bs, shape.level == 0, count);
+    if count * entry > toc_len {
+        return Err(corrupt(shape.structure, shape.paddr, "table of contents overflow"));
+    }
     let val_end = bs - if root { INFO_LEN } else { 0 };
     let key_start = NODE_HEADER_END + toc_len;
     let overflow = || corrupt(shape.structure, shape.paddr, "node overflow");
