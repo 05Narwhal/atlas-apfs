@@ -54,6 +54,8 @@ pub struct VolumeWrite {
     index: usize,
     oid: u64,
     view: Mutex<View>,
+    /// A view that only reads (a volume the writer does not write).
+    read_only: bool,
 }
 
 fn now_ns() -> u64 {
@@ -67,19 +69,24 @@ fn now_ns() -> u64 {
 /// The reader's volume number `index` on the newest checkpoint of `target`.
 fn mount_view(target: &Arc<dyn BlockTarget>, index: usize) -> Result<Arc<dyn FileSystem>> {
     let source: Arc<dyn BlockSource> = target.clone();
-    let volumes = crate::mount(source)?;
-    match volumes.into_iter().nth(index) {
-        Some(v) => match v.state {
-            VolumeState::Ready(fs) => Ok(fs),
-            VolumeState::Failed(e) => Err(e),
-            _ => Err(Error::unsupported("this volume cannot be read")),
-        },
-        None => Err(Error::unsupported("there is no such volume")),
+    match crate::mount_slot(source, index)?.state {
+        VolumeState::Ready(fs) => Ok(fs),
+        VolumeState::Failed(e) => Err(e),
+        _ => Err(Error::unsupported("this volume cannot be read")),
     }
 }
 
 impl VolumeWrite {
     pub(crate) fn open(shared: Arc<Shared>, index: usize, oid: u64) -> Result<Arc<Self>> {
+        Self::open_as(shared, index, oid, false)
+    }
+
+    pub(crate) fn open_as(
+        shared: Arc<Shared>,
+        index: usize,
+        oid: u64,
+        read_only: bool,
+    ) -> Result<Arc<Self>> {
         let (xid, fs) = {
             let w = shared.lock();
             (w.xid(), mount_view(&shared.target, index)?)
@@ -89,6 +96,7 @@ impl VolumeWrite {
             index,
             oid,
             view: Mutex::new(View { xid, fs }),
+            read_only,
         }))
     }
 
@@ -180,7 +188,7 @@ impl FileSystem for VolumeWrite {
             .identity()
     }
     fn writer(&self) -> Option<&dyn FileSystemWrite> {
-        Some(self)
+        (!self.read_only).then_some(self as &dyn FileSystemWrite)
     }
 }
 

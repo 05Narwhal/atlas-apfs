@@ -210,6 +210,18 @@ impl ApfsWrite {
         VolumeWrite::open(Arc::clone(&self.shared), index, oid)
     }
 
+    /// The volume number `index` for reading only, through the writer: it sees the
+    /// newest checkpoint the writer made, which a read mount made earlier does not (blocks
+    /// of an older checkpoint are reused after two commits). Any volume, refused or not.
+    pub fn read_volume(&self, index: usize) -> Result<Arc<VolumeWrite>> {
+        match self.volumes.get(index) {
+            Some(v) => VolumeWrite::open_as(Arc::clone(&self.shared), index, v.oid, true),
+            None => Err(atlas_fs_core::error::Error::unsupported(
+                "there is no such volume",
+            )),
+        }
+    }
+
     /// Runs our checker on the container as it is on the disk now.
     pub fn check(&self) -> Result<CheckReport> {
         check(self.target_as_source())
@@ -275,6 +287,27 @@ mod tests {
         bad.set_block(0, &[0xAB; 4096]);
         assert!(write_check(bad.clone()).is_err());
         assert!(bad.log().is_empty());
+    }
+
+    #[test]
+    fn a_read_view_reads_and_cannot_write() {
+        use atlas_fs_core::fs::FileSystem;
+        let t = Sparse::fixture();
+        let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+        let v = w.read_volume(0).unwrap();
+        assert!(v.writer().is_none());
+        assert!(v.read_dir(v.root()).is_ok());
+        assert!(w.read_volume(5).is_err());
+        let names: Vec<String> = crate::mount(t)
+            .unwrap()
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        let writers: Vec<String> = w.volumes().iter().map(|v| v.name.clone()).collect();
+        assert_eq!(
+            names, writers,
+            "the reader and the writer number volumes alike"
+        );
     }
 
     fn bytes(fs: &dyn atlas_fs_core::fs::FileSystem, node: atlas_fs_core::fs::NodeId) -> Vec<u8> {

@@ -116,6 +116,17 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Vec<ContainerVolume>> {
         .collect())
 }
 
+/// Opens the container and only the volume in slot `index` (the writer's
+/// reader asks for one volume after every checkpoint; opening all of them
+/// each time costs a Mac container with six volumes six times as much).
+pub(crate) fn mount_slot(source: Arc<dyn BlockSource>, index: usize) -> Result<ContainerVolume> {
+    let container = Container::open(source)?;
+    match container.superblock.fs_oids.get(index) {
+        Some(&oid) => Ok(open_slot(&container, oid)),
+        None => Err(Error::unsupported("there is no such volume")),
+    }
+}
+
 /// The volume superblock named by the virtual oid `oid`, as of the
 /// container's checkpoint.
 fn read_superblock(container: &Container, oid: u64) -> Result<ApfsSuperblock> {
