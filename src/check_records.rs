@@ -21,9 +21,11 @@ use crate::records::{OBJ_ID_MASK, drec_name, name_text};
 use crate::write::files::ExtRef;
 use crate::write::hash;
 use crate::write::recs::{
-    I_BSD, Ino, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, T_DIR_REC, T_DSTREAM_ID, T_FILE_EXTENT, T_INODE,
-    T_XATTR,
+    I_BSD, I_FLAGS, INODE_HAS_FINDER_INFO, INODE_HAS_RSRC_FORK, INODE_IS_SPARSE,
+    INODE_NO_RSRC_FORK, Ino, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, T_DIR_REC, T_DSTREAM_ID,
+    T_FILE_EXTENT, T_INODE, T_XATTR, X_SPARSE_BYTES, XATTR_DATA_EMBEDDED, XATTR_FILE_SYSTEM_OWNED,
 };
+use crate::write::xattr::{FINDER_INFO, RESOURCE_FORK, SYMLINK_XATTR};
 
 /// Offsets in the volume superblock.
 const SB_INCOMPAT: usize = 56;
@@ -41,6 +43,10 @@ const XATTR_DATA_STREAM: u16 = 0x1;
 struct Stream {
     /// Bytes of the extents that hold data.
     mapped: u64,
+    /// Bytes of all the extents, holes included.
+    total: u64,
+    /// Bytes of the holes (extents with block address 0).
+    holes: u64,
     /// End of the last extent, in bytes.
     end: u64,
 }
@@ -73,6 +79,8 @@ pub(crate) fn check_records(
     let mut streams: HashMap<u64, Stream> = HashMap::new();
     let mut stream_records: HashMap<u64, u32> = HashMap::new();
     let mut xattr_streams: Vec<(u64, u64)> = Vec::new();
+    // (inode id, key, value) of every extended attribute.
+    let mut xattrs: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
     let mut runs: Vec<(u64, u64)> = Vec::new();
     let mut last_end: HashMap<u64, u64> = HashMap::new();
 
@@ -111,17 +119,27 @@ pub(crate) fn check_records(
                         "stream {id}: an extent of {len} bytes at {logical}"
                     ));
                 }
-                if logical < last_end.get(&id).copied().unwrap_or(0) {
+                let expected = last_end.get(&id).copied().unwrap_or(0);
+                if logical < expected {
                     err(format!("stream {id}: extents overlap at {logical}"));
+                } else if logical > expected {
+                    // A hole is a record with block address 0, never a gap (measured with apfsck).
+                    err(format!(
+                        "stream {id}: extents are not consecutive at {logical}"
+                    ));
                 }
                 last_end.insert(id, logical + len);
                 s.end = logical + len;
-                if paddr != 0 {
+                s.total += len;
+                if paddr == 0 {
+                    s.holes += len;
+                } else {
                     s.mapped += len;
                     runs.push((paddr, len / block_size));
                 }
             }
             T_XATTR => {
+                xattrs.push((id, k.clone(), v.clone()));
                 if le_u16(v, 0).unwrap_or(0) & XATTR_DATA_STREAM != 0
                     && let Some(sid) = le_u64(v, 4)
                 {
@@ -209,10 +227,23 @@ pub(crate) fn check_records(
             let own = streams.get(&i.private_id());
             match (i.dstream(), own) {
                 (Some((size, alloc)), Some(s)) => {
-                    if alloc != s.mapped {
+                    if alloc != s.total {
                         err(format!(
                             "inode {id}: its stream says {alloc} bytes are allocated, its extents hold {}",
-                            s.mapped
+                            s.total
+                        ));
+                    }
+                    let sparse_field = i.field(X_SPARSE_BYTES).and_then(|f| le_u64(&f.data, 0));
+                    if (i.u64_at(I_FLAGS) & INODE_IS_SPARSE != 0) != (s.holes > 0) {
+                        err(format!(
+                            "inode {id}: the sparse flag does not match its extents"
+                        ));
+                    }
+                    if sparse_field.unwrap_or(0) != s.holes {
+                        err(format!(
+                            "inode {id}: it says {} bytes are sparse, its extents have {} in holes",
+                            sparse_field.unwrap_or(0),
+                            s.holes
                         ));
                     }
                     if size > s.end {
@@ -234,6 +265,7 @@ pub(crate) fn check_records(
             let _ = I_BSD;
         }
     }
+    check_xattrs(&inodes, &xattrs, &streams, &stream_records, &mut err);
     for (at, have, what) in [
         (SB_NUM_FILES, files, "files"),
         (SB_NUM_DIRS, dirs, "folders"),
@@ -332,4 +364,121 @@ fn coverage(runs: &[(u64, u64)]) -> Vec<(u64, u64, u32)> {
         from = at;
     }
     out
+}
+
+/// Extended attributes and what depends on them: the record's shape, stream
+/// attributes against their extents, the internal flags that mirror Finder
+/// information and the resource fork, and a link's target (design §6.4).
+fn check_xattrs(
+    inodes: &BTreeMap<u64, Ino>,
+    xattrs: &[(u64, Vec<u8>, Vec<u8>)],
+    streams: &HashMap<u64, Stream>,
+    stream_records: &HashMap<u64, u32>,
+    err: &mut dyn FnMut(String),
+) {
+    let mut finder: HashMap<u64, bool> = HashMap::new();
+    let mut rsrc: HashMap<u64, bool> = HashMap::new();
+    let mut targets: HashMap<u64, u32> = HashMap::new();
+    for (id, k, v) in xattrs {
+        let len = usize::from(le_u16(k, 8).unwrap_or(0));
+        let Some(raw) = k.get(10..10 + len) else {
+            err(format!("inode {id}: an attribute name runs past its key"));
+            continue;
+        };
+        if raw.last() != Some(&0) {
+            err(format!("inode {id}: an attribute name lacks its NUL"));
+            continue;
+        }
+        let name = String::from_utf8_lossy(&raw[..raw.len() - 1]).into_owned();
+        let flags = le_u16(v, 0).unwrap_or(0);
+        let xlen = usize::from(le_u16(v, 2).unwrap_or(0));
+        let embedded = flags & XATTR_DATA_EMBEDDED != 0;
+        let stream = flags & XATTR_DATA_STREAM != 0;
+        if embedded == stream {
+            err(format!(
+                "inode {id}: attribute {name:?} is neither embedded nor a stream, or both"
+            ));
+            continue;
+        }
+        if v.len() != 4 + xlen {
+            err(format!(
+                "inode {id}: attribute {name:?} has a length that does not match its record"
+            ));
+            continue;
+        }
+        if stream {
+            let (sid, size, alloc) = (
+                le_u64(v, 4).unwrap_or(0),
+                le_u64(v, 12).unwrap_or(0),
+                le_u64(v, 20).unwrap_or(0),
+            );
+            match streams.get(&sid) {
+                None => err(format!("inode {id}: attribute {name:?} has no extents")),
+                Some(s) => {
+                    if alloc != s.total {
+                        err(format!(
+                            "inode {id}: attribute {name:?} says {alloc} bytes are allocated, its extents hold {}",
+                            s.total
+                        ));
+                    }
+                    if size > s.end {
+                        err(format!(
+                            "inode {id}: attribute {name:?} is longer than its extents"
+                        ));
+                    }
+                }
+            }
+            if stream_records.contains_key(&sid) {
+                err(format!(
+                    "inode {id}: the stream of attribute {name:?} has a stream record (attribute streams have none)"
+                ));
+            }
+        }
+        if name == FINDER_INFO {
+            finder.insert(*id, true);
+        } else if name == RESOURCE_FORK {
+            rsrc.insert(*id, true);
+        } else if name == SYMLINK_XATTR {
+            *targets.entry(*id).or_default() += 1;
+            let text = v.get(4..).unwrap_or(&[]);
+            if !embedded || flags & XATTR_FILE_SYSTEM_OWNED == 0 {
+                err(format!(
+                    "inode {id}: the link target is not an embedded attribute of the file system"
+                ));
+            } else if text.last() != Some(&0) || text[..text.len() - 1].contains(&0) {
+                err(format!(
+                    "inode {id}: the link target is not one NUL-terminated string"
+                ));
+            }
+        }
+    }
+    for (&id, i) in inodes {
+        let f = i.u64_at(I_FLAGS);
+        if (f & INODE_HAS_FINDER_INFO != 0) != finder.contains_key(&id) {
+            err(format!(
+                "inode {id}: the Finder information flag does not match its attributes"
+            ));
+        }
+        if (f & INODE_HAS_RSRC_FORK != 0) != rsrc.contains_key(&id) {
+            err(format!(
+                "inode {id}: the resource fork flag does not match its attributes"
+            ));
+        }
+        if f & INODE_HAS_RSRC_FORK != 0 && f & INODE_NO_RSRC_FORK != 0 {
+            err(format!("inode {id}: both resource fork flags are set"));
+        }
+        let link = i.mode() & S_IFMT == S_IFLNK;
+        let n = targets.get(&id).copied().unwrap_or(0);
+        if link && n != 1 {
+            err(format!("inode {id}: a link with {n} targets"));
+        }
+        if !link && n != 0 {
+            err(format!(
+                "inode {id}: a link target on something that is not a link"
+            ));
+        }
+        if link && i.dstream().is_some() {
+            err(format!("inode {id}: a link with a data stream"));
+        }
+    }
 }

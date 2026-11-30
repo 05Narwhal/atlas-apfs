@@ -20,8 +20,9 @@ use super::tx::{ContainerWriter, read_only};
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, DirStream, Extent, FileAttributes, FileSystem, FileSystemWrite,
-    Metadata, NewFile, NewTimes, NodeId, NodeKind, Owner, ScanEntry, ScanSummary, SetTimes,
-    SnapshotInfo, Stream, VolumeIdentity, VolumeInfo, VolumeState, WriteSupport, XattrInfo,
+    LinkKind, Metadata, NewFile, NewTimes, NodeId, NodeKind, Owner, ScanEntry, ScanSummary,
+    SetTimes, SnapshotInfo, Stream, VolumeIdentity, VolumeInfo, VolumeState, WriteSupport,
+    XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
@@ -210,7 +211,7 @@ impl FileSystemWrite for VolumeWrite {
             s.rename = no("The top folder of a volume cannot be renamed");
             s.remove = no("The top folder of a volume cannot be removed");
         }
-        s.streams = no("Extended attributes are not written yet");
+        s.streams = Allowed::Yes;
         s.links = no("Links are not written yet");
         s.clone = no("Clones are not written yet");
         s.security = no("APFS keeps an owner and a mode, not permissions lists");
@@ -251,9 +252,23 @@ impl FileSystemWrite for VolumeWrite {
         spec: &NewFile,
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<NodeId> {
-        // Holes are written as data until sparse files arrive (A5); `compress`
-        // is ignored (design §2).
-        let node = self.create_file(parent, name, data, spec.len, &spec.times, progress)?;
+        // `compress` is ignored (design §2); holes are kept as holes (§6.6).
+        let node = if spec.holes.is_empty() {
+            self.create_file(parent, name, data, spec.len, &spec.times, progress)?
+        } else {
+            self.run(|op| {
+                op.create_file_holes(
+                    parent,
+                    name,
+                    data,
+                    spec.len,
+                    &spec.holes,
+                    &spec.times,
+                    None,
+                    progress,
+                )
+            })?
+        };
         if let Some(a) = spec.attributes {
             match self.set_attributes(node, a) {
                 Ok(()) | Err(Error::Unsupported(_)) => {}
@@ -284,6 +299,37 @@ impl FileSystemWrite for VolumeWrite {
 
     fn check_name(&self, parent: NodeId, name: &str) -> Result<()> {
         self.run(|op| op.check_new_name(parent.0, name))
+    }
+
+    fn write_xattr(
+        &self,
+        node: NodeId,
+        name: &str,
+        data: &mut dyn std::io::Read,
+        len: u64,
+        progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<()> {
+        self.run(|op| op.write_xattr(node, name, data, len, progress))
+    }
+
+    fn remove_xattr(&self, node: NodeId, name: &str) -> Result<()> {
+        self.run(|op| op.remove_xattr(node, name))
+    }
+
+    fn create_link(
+        &self,
+        parent: NodeId,
+        name: &str,
+        target: &str,
+        kind: LinkKind,
+        times: &NewTimes,
+    ) -> Result<NodeId> {
+        match kind {
+            LinkKind::Symlink { .. } => {
+                self.run(|op| op.create_symlink(parent, name, target, times))
+            }
+            LinkKind::Junction => Err(Error::unsupported("junctions")),
+        }
     }
 
     fn set_times(&self, node: NodeId, times: &SetTimes) -> Result<()> {

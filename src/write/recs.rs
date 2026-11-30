@@ -26,6 +26,16 @@ pub(crate) const T_FILE_EXTENT: u8 = 8;
 pub(crate) const T_DIR_REC: u8 = 9;
 pub(crate) const T_SIBLING_MAP: u8 = 12;
 
+// Directory entry types (`DT_*`) beyond the folder and file the reader names.
+pub(crate) const DT_LNK: u16 = 10;
+
+// Extended attribute record flags (`XATTR_*`).
+pub(crate) const XATTR_DATA_STREAM: u16 = 0x1;
+pub(crate) const XATTR_DATA_EMBEDDED: u16 = 0x2;
+pub(crate) const XATTR_FILE_SYSTEM_OWNED: u16 = 0x4;
+/// The most bytes macOS keeps inside the xattr record (`XATTR_MAX_EMBEDDED_SIZE`).
+pub(crate) const XATTR_MAX_EMBEDDED: usize = 3804;
+
 // Offsets in an inode value (`j_inode_val_t`).
 pub(crate) const I_PARENT: usize = 0;
 pub(crate) const I_PRIVATE: usize = 8;
@@ -51,6 +61,10 @@ pub(crate) const S_IFLNK: u16 = 0o120_000;
 pub(crate) const X_NAME: u8 = 4;
 pub(crate) const X_DSTREAM: u8 = 8;
 pub(crate) const X_DIR_STATS: u8 = 10;
+pub(crate) const X_SPARSE_BYTES: u8 = 13;
+
+/// The directory record's extended field that names a hard link (`DREC_EXT_TYPE_SIBLING_ID`).
+pub(crate) const DREC_X_SIBLING_ID: u8 = 1;
 
 // Extended field flags.
 pub(crate) const XF_DO_NOT_COPY: u8 = 0x02;
@@ -113,6 +127,74 @@ pub(crate) fn drec_value(file_id: u64, date_added: u64, dt: u16) -> Vec<u8> {
     let mut v = file_id.to_le_bytes().to_vec();
     v.extend_from_slice(&date_added.to_le_bytes());
     v.extend_from_slice(&dt.to_le_bytes());
+    v
+}
+
+/// A directory record's value for one name of a hard-linked item: the plain
+/// value and the sibling id extended field.
+pub(crate) fn drec_value_linked(file_id: u64, date_added: u64, dt: u16, sibling: u64) -> Vec<u8> {
+    let mut v = drec_value(file_id, date_added, dt);
+    v.extend_from_slice(&encode_fields(&[Field {
+        kind: DREC_X_SIBLING_ID,
+        flags: DREC_SIBLING_FLAGS,
+        data: sibling.to_le_bytes().to_vec(),
+    }]));
+    v
+}
+
+/// The flags the sibling id field of a directory record carries.
+pub(crate) const DREC_SIBLING_FLAGS: u8 = XF_SYSTEM_FIELD;
+
+/// The sibling id a directory record's value carries (`None` for a plain name).
+pub(crate) fn drec_sibling(value: &[u8]) -> Result<Option<u64>> {
+    let fields = parse_fields(value.get(18..).unwrap_or(&[]))?;
+    Ok(fields
+        .iter()
+        .find(|f| f.kind == DREC_X_SIBLING_ID)
+        .and_then(|f| le_u64(&f.data, 0)))
+}
+
+/// A sibling link record's value: the folder and the name of one hard link.
+pub(crate) fn sibling_link_value(parent: u64, name: &str) -> Vec<u8> {
+    let mut v = parent.to_le_bytes().to_vec();
+    v.extend_from_slice(
+        &u16::try_from(name.len() + 1)
+            .unwrap_or(u16::MAX)
+            .to_le_bytes(),
+    );
+    v.extend_from_slice(name.as_bytes());
+    v.push(0);
+    v
+}
+
+/// Parses a sibling link value: (parent folder, name).
+pub(crate) fn parse_sibling_link(value: &[u8]) -> Result<(u64, String)> {
+    let parent = le_u64(value, 0).ok_or_else(|| bad("sibling link record is too short"))?;
+    let len = usize::from(le_u16(value, 8).ok_or_else(|| bad("sibling link record is too short"))?);
+    let raw = value
+        .get(10..10 + len)
+        .ok_or_else(|| bad("sibling link name runs past its record"))?;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    Ok((parent, String::from_utf8_lossy(&raw[..end]).into_owned()))
+}
+
+/// An extended attribute record's value with the data in the record.
+pub(crate) fn xattr_value_embedded(flags: u16, data: &[u8]) -> Vec<u8> {
+    let mut v = (flags | XATTR_DATA_EMBEDDED).to_le_bytes().to_vec();
+    v.extend_from_slice(&u16::try_from(data.len()).unwrap_or(u16::MAX).to_le_bytes());
+    v.extend_from_slice(data);
+    v
+}
+
+/// An extended attribute record's value that points at a data stream `sid`.
+pub(crate) fn xattr_value_stream(flags: u16, sid: u64, size: u64, alloc: u64) -> Vec<u8> {
+    let mut v = (flags | XATTR_DATA_STREAM).to_le_bytes().to_vec();
+    v.extend_from_slice(&48u16.to_le_bytes());
+    v.extend_from_slice(&sid.to_le_bytes());
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(&alloc.to_le_bytes());
+    // default crypto id, bytes written, bytes read
+    v.extend_from_slice(&[0u8; 24]);
     v
 }
 

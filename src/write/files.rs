@@ -320,7 +320,7 @@ impl Op<'_> {
 
     /// Checks that `blocks` of data and the records fit: free space, the
     /// volume's quota, and that no volume holds a reserve (not written yet).
-    fn check_room(&mut self, blocks: u64) -> Result<()> {
+    pub(crate) fn check_room(&mut self, blocks: u64) -> Result<()> {
         let need = blocks.saturating_add(METADATA_HEADROOM);
         let free = self.io.free_blocks();
         if free < need {
@@ -401,7 +401,7 @@ impl Op<'_> {
 
     /// Takes the blocks for `len` bytes and fills them from `data`. On any
     /// failure the blocks go straight back.
-    fn new_data(
+    pub(crate) fn new_data(
         &mut self,
         len: u64,
         data: &mut dyn Read,
@@ -425,7 +425,7 @@ impl Op<'_> {
 
     /// The records of a new or replaced data stream of `id`: file extents,
     /// extent references and the stream record.
-    fn put_stream(&mut self, id: u64, extents: &[Extent], with_ref: bool) -> Result<()> {
+    pub(crate) fn put_stream(&mut self, id: u64, extents: &[Extent], with_ref: bool) -> Result<()> {
         let bs = self.bs();
         let mut logical = 0u64;
         for e in extents {
@@ -668,6 +668,9 @@ impl Op<'_> {
         } else {
             ino.fields.retain(|f| f.kind != X_DSTREAM);
         }
+        // New data has no holes: the sparse marks of the old data go.
+        ino.set_u64(I_FLAGS, ino.u64_at(I_FLAGS) & !INODE_IS_SPARSE);
+        ino.fields.retain(|f| f.kind != X_SPARSE_BYTES);
         if compressed {
             ino.set_u32(I_BSD, ino.u32_at(I_BSD) & !UF_COMPRESSED);
             ino.set_u64(I_FLAGS, ino.u64_at(I_FLAGS) & !INODE_HAS_UNCOMPRESSED_SIZE);
@@ -681,6 +684,37 @@ impl Op<'_> {
         self.put_inode(id, &ino, PutMode::Replace)?;
         Ok(())
     }
+}
+
+/// Reads exactly `buf.len()` bytes from `data`; `base` is how many bytes of
+/// the whole transfer came before (for the error's offset).
+pub(crate) fn read_full(data: &mut dyn Read, buf: &mut [u8], base: u64) -> Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        match data.read(&mut buf[got..]) {
+            Ok(0) => {
+                return Err(Error::io(
+                    IoContext::Read {
+                        offset: base + got as u64,
+                        len: buf.len() as u64,
+                    },
+                    std::io::ErrorKind::UnexpectedEof.into(),
+                ));
+            }
+            Ok(k) => got += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Err(Error::io(
+                    IoContext::Read {
+                        offset: base + got as u64,
+                        len: buf.len() as u64,
+                    },
+                    e,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An xattr key's name without the NUL.
