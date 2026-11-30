@@ -178,6 +178,21 @@ fn role_of(role: u16) -> Option<VolumeRole> {
     }
 }
 
+/// Fixtures for the tests of crates built on this one (feature `test-util`).
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub mod testing {
+    use std::sync::Arc;
+
+    use atlas_fs_core::io::block::BlockTarget;
+
+    /// A fresh `mkapfs` container (64 MiB, one case-sensitive volume called `T`) in memory.
+    #[must_use]
+    pub fn fixture_target() -> Arc<dyn BlockTarget> {
+        crate::write::testkit::Sparse::fixture()
+    }
+}
+
 /// Entry points for the fuzz targets in `fuzz/`. Not an API: they exist so
 /// the targets can reach parsers that are private to the engine.
 #[doc(hidden)]
@@ -202,6 +217,170 @@ pub mod fuzzing {
             if let Ok(node) = Node::parse(data.to_vec().into_boxed_slice(), 0, &spec) {
                 for i in 0..node.len() {
                     let _ = (node.key(i).len(), node.value(i).map(<[u8]>::len));
+                }
+            }
+        }
+    }
+
+    /// Mounts the `mkapfs` fixture for writing with `data` laid over its populated blocks,
+    /// runs the script on volume 0, closes, checks, mounts it again and reads everything
+    /// back. `data` is two bytes of script length, the script (three bytes a step: an
+    /// operation and two operands), then patches (four bytes each: a position in the
+    /// fixture's populated blocks as three bytes, and a value). Errors are fine; a panic or
+    /// a hang is the bug.
+    #[cfg(feature = "test-util")]
+    pub fn write_sequence(data: &[u8]) {
+        use super::write::testkit::Sparse;
+        use atlas_fs_core::fs::{FileAttributes, FileSystem, NewTimes, NodeId};
+        use atlas_fs_core::io::block::BlockSource;
+        use std::ops::ControlFlow;
+
+        const MAX_STEPS: usize = 120;
+        let Some((head, rest)) = data.split_at_checked(2) else {
+            return;
+        };
+        let n = usize::from(u16::from_le_bytes([head[0], head[1]]));
+        let Some((script, patches)) = rest.split_at_checked(n.min(rest.len())) else {
+            return;
+        };
+        let target = Sparse::fixture();
+        let populated = target.populated();
+        for p in patches.chunks_exact(4).take(64) {
+            let pos = usize::from(p[0]) | usize::from(p[1]) << 8 | usize::from(p[2]) << 16;
+            if let Some(&(paddr, _)) = populated.get(pos / 4096 % populated.len().max(1)) {
+                let mut block = target.block(paddr);
+                if let Some(b) = block.get_mut(pos % 4096) {
+                    *b = p[3];
+                    target.set_block(paddr, &block);
+                }
+            }
+        }
+        let Ok(w) = super::mount_writable(target.clone(), super::WriteOptions::default()) else {
+            return;
+        };
+        let Ok(vol) = w.volume(0) else {
+            return;
+        };
+        let Some(wr) = vol.writer() else {
+            return;
+        };
+        let times = NewTimes::default();
+        let mut ids: Vec<NodeId> = vec![vol.root()];
+        for step in script.chunks_exact(3).take(MAX_STEPS) {
+            let (op, a, b) = (step[0] % 9, usize::from(step[1]), step[2]);
+            let pick = |i: usize| ids.get(i % ids.len()).copied().unwrap_or(NodeId(2));
+            let bytes = vec![b; usize::from(b) * 37 % 9000];
+            let len = bytes.len() as u64;
+            match op {
+                0 => {
+                    if let Ok(id) = wr.create_file(
+                        pick(a),
+                        &format!("f{b}"),
+                        &mut &bytes[..],
+                        len,
+                        &times,
+                        &mut |_| ControlFlow::Continue(()),
+                    ) {
+                        ids.push(id);
+                    }
+                }
+                1 => {
+                    if let Ok(id) = wr.create_dir(pick(a), &format!("d{b}"), &times) {
+                        ids.push(id);
+                    }
+                }
+                2 => {
+                    let victim = pick(a);
+                    if wr.remove(victim).is_ok() {
+                        ids.retain(|x| *x != victim);
+                    }
+                }
+                3 => {
+                    let _ = wr.rename(pick(a), pick(usize::from(b)), &format!("r{b}"));
+                }
+                4 => {
+                    let _ = wr.overwrite(pick(a), &mut &bytes[..], len, &times, &mut |_| {
+                        ControlFlow::Continue(())
+                    });
+                }
+                5 => {
+                    let _ = wr.set_attributes(pick(a), FileAttributes(u32::from(b)));
+                }
+                6 => {
+                    if let Ok(id) = wr.clone_file(pick(a), pick(usize::from(b)), &format!("c{b}")) {
+                        ids.push(id);
+                    }
+                }
+                7 => {
+                    let _ = wr.write_xattr(
+                        pick(a),
+                        &format!("user.x{}", b % 5),
+                        &mut &bytes[..],
+                        len,
+                        &mut |_| ControlFlow::Continue(()),
+                    );
+                }
+                _ => {
+                    // Commits in between, and a copy that is cancelled.
+                    if b % 2 == 0 {
+                        let _ = w.commit();
+                    } else {
+                        let _ = wr.create_file(
+                            pick(a),
+                            &format!("x{b}"),
+                            &mut &bytes[..],
+                            len,
+                            &times,
+                            &mut |_| ControlFlow::Break(()),
+                        );
+                    }
+                }
+            }
+        }
+        let _ = w.close();
+        let snapshot = target.snapshot();
+        let _ = super::check::check(snapshot.clone() as std::sync::Arc<dyn BlockSource>);
+        read_everything(snapshot);
+    }
+
+    /// Mounts `source` read-only and reads the folders and the first bytes of every file.
+    #[cfg(feature = "test-util")]
+    fn read_everything(source: std::sync::Arc<dyn atlas_fs_core::io::block::BlockSource>) {
+        use atlas_fs_core::fs::{DirBatch, DirProgress, NodeKind, Stream, VolumeState};
+        let Ok(volumes) = super::mount(source) else {
+            return;
+        };
+        for v in volumes {
+            let VolumeState::Ready(fs) = v.state else {
+                continue;
+            };
+            let mut stack = vec![fs.root()];
+            let mut seen = 0usize;
+            while let Some(dir) = stack.pop() {
+                seen += 1;
+                if seen > 2000 {
+                    break;
+                }
+                let Ok(mut stream) = fs.read_dir(dir) else {
+                    continue;
+                };
+                let mut batch = DirBatch::new();
+                for _ in 0..8 {
+                    batch.clear();
+                    let Ok(progress) = stream.next_batch(&mut batch, 256) else {
+                        break;
+                    };
+                    for e in batch.iter() {
+                        if e.kind == NodeKind::Directory {
+                            stack.push(e.node);
+                        } else if let Ok(src) = fs.open(e.node, Stream::Data) {
+                            let mut buf = vec![0u8; src.len().min(1 << 16) as usize];
+                            let _ = src.read_at(0, &mut buf);
+                        }
+                    }
+                    if progress == DirProgress::Done {
+                        break;
+                    }
                 }
             }
         }

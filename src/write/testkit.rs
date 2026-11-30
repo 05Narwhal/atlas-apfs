@@ -65,6 +65,15 @@ impl Sparse {
         s
     }
 
+    /// The blocks that hold something, with their contents, in block order.
+    pub fn populated(&self) -> Vec<(u64, Vec<u8>)> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all: Vec<(u64, Vec<u8>)> =
+            state.blocks.iter().map(|(k, v)| (*k, v.clone())).collect();
+        all.sort_by_key(|(k, _)| *k);
+        all
+    }
+
     /// A copy of the current contents (without the log).
     pub fn snapshot(&self) -> Arc<Self> {
         let s = Self::new(self.total);

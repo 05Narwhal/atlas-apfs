@@ -13,6 +13,8 @@ pub(crate) mod freequeue;
 pub(crate) mod fs;
 pub(crate) mod hash;
 pub(crate) mod links;
+#[cfg(test)]
+pub(crate) mod macqueue;
 pub(crate) mod mount;
 pub(crate) mod omap;
 pub(crate) mod recs;
@@ -20,8 +22,10 @@ pub(crate) mod recs;
 pub(crate) mod snapshot;
 pub(crate) mod spaceman;
 pub(crate) mod sparse;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) mod testkit;
+#[cfg(test)]
+pub(crate) mod timing;
 pub(crate) mod tx;
 pub(crate) mod volume;
 pub(crate) mod xattr;
