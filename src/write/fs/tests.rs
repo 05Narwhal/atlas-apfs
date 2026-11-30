@@ -109,9 +109,8 @@ fn real_folders() {
         .unwrap();
     }
     w.commit(false).unwrap();
-    let p = out_dir().join("a4-folders.img");
-    t.dump(&p).unwrap();
-    assert_eq!(crate::write::testkit::apfsck(&p), "");
+    let p = ("a4-folders.img").to_string();
+    assert_eq!(t.apfsck_in_wsl(&p), "");
 }
 
 #[test]
@@ -128,9 +127,8 @@ fn real_oracle_notices_wrong_counters_and_hashes() {
     })
     .unwrap();
     w.commit(false).unwrap();
-    let p = out_dir().join("a4-wrong-count.img");
-    t.dump(&p).unwrap();
-    let out = crate::write::testkit::apfsck(&p);
+    let p = ("a4-wrong-count.img").to_string();
+    let out = t.apfsck_in_wsl(&p);
     assert!(
         !out.is_empty(),
         "apfsck did not notice a wrong directory count"
@@ -151,9 +149,8 @@ fn real_oracle_notices_wrong_counters_and_hashes() {
     })
     .unwrap();
     w.commit(false).unwrap();
-    let p = out_dir().join("a4-wrong-hash.img");
-    t.dump(&p).unwrap();
-    assert!(!crate::write::testkit::apfsck(&p).is_empty());
+    let p = ("a4-wrong-hash.img").to_string();
+    assert!(!t.apfsck_in_wsl(&p).is_empty());
 }
 
 use atlas_fs_core::fs::Stream;
@@ -316,7 +313,7 @@ fn names_and_moves_are_checked_before_anything_changes() {
     let b = mkdir(&mut w, a, "B").unwrap();
     let f = put(&mut w, root, "f", b"x").unwrap();
     w.commit(false).unwrap();
-    for bad in ["", ".", "..", "a/b", &"x".repeat(255)] {
+    for bad in ["", ".", "..", "a/b", &"x".repeat(255), "\u{1f80}"] {
         let e = mkdir(&mut w, root, bad);
         assert!(
             matches!(e, Err(Error::InvalidName { .. })),
@@ -371,9 +368,8 @@ fn real_files() {
         );
     }
     w.commit(false).unwrap();
-    let p = out_dir().join("a4-files-1.img");
-    t.dump(&p).unwrap();
-    assert_eq!(crate::write::testkit::apfsck(&p), "", "after the creates");
+    let p = ("a4-files-1.img").to_string();
+    assert_eq!(t.apfsck_in_wsl(&p), "", "after the creates");
     let new = pattern(70_000, 7);
     w.operate(1026, NOW, |op| {
         op.overwrite(
@@ -389,13 +385,8 @@ fn real_files() {
         .unwrap();
     w.operate(1026, NOW, |op| op.remove(ids[2])).unwrap();
     w.commit(false).unwrap();
-    let p = out_dir().join("a4-files-2.img");
-    t.dump(&p).unwrap();
-    assert_eq!(
-        crate::write::testkit::apfsck(&p),
-        "",
-        "after overwrite, rename, remove"
-    );
+    let p = ("a4-files-2.img").to_string();
+    assert_eq!(t.apfsck_in_wsl(&p), "", "after overwrite, rename, remove");
     for id in [ids[0], ids[1], ids[3], ids[4], ids[5]] {
         w.operate(1026, NOW, |op| op.remove(id)).unwrap();
     }
@@ -403,11 +394,326 @@ fn real_files() {
     w.commit(false).unwrap();
     w.commit(true).unwrap();
     w.commit(true).unwrap();
-    let p = out_dir().join("a4-files-3.img");
-    t.dump(&p).unwrap();
-    assert_eq!(
-        crate::write::testkit::apfsck(&p),
-        "",
-        "after removing everything"
+    let p = ("a4-files-3.img").to_string();
+    assert_eq!(t.apfsck_in_wsl(&p), "", "after removing everything");
+}
+
+/// Names that tell the folds apart (design §5.4): composed and decomposed
+/// letters, full folds (ß), the dotted capital I, ligatures, final sigma,
+/// the Kelvin sign, Hangul, Georgian Mtavruli (Unicode 11), Greek with
+/// ypogegrammeni, Ohm and Angstrom, a CJK compatibility letter, an emoji.
+const TRICKY: &[&str] = &[
+    "Caf\u{e9}",
+    "Stra\u{df}e",
+    "\u{130}stanbul",
+    "\u{fb01}le",
+    "\u{3a3}\u{3af}\u{3c3}\u{3c5}\u{3c6}\u{3bf}\u{3c2}",
+    "\u{212a}elvin",
+    "\u{d55c}\u{ae00}",
+    "\u{1c90}\u{1c91}",
+    "\u{1f80}",
+    "\u{1fb3}\u{301}",
+    "\u{2126}",
+    "\u{212b}ngstr\u{f6}m",
+    "\u{f900}",
+    "\u{1f600}",
+    "MiXeD cAsE",
+    "a\u{301}\u{323}",
+    "\u{1e9b}\u{323}",
+];
+
+#[test]
+#[ignore = "needs apfsck in WSL"]
+fn real_names_on_both_kinds_of_container() {
+    let mut bad = Vec::new();
+    let mut refused = 0;
+    for (i, name) in TRICKY.iter().enumerate() {
+        let t = Sparse::fixture();
+        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        match mkdir(&mut w, NodeId(ROOT_ID), name) {
+            Err(Error::InvalidName { .. }) => {
+                refused += 1;
+                continue;
+            }
+            r => {
+                r.unwrap();
+            }
+        }
+        w.commit(false).unwrap();
+        let out = t.apfsck_in_wsl(&format!("a4-name-{i}.img"));
+        if !out.is_empty() {
+            bad.push(format!("{name:?}: {out}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    assert!(
+        refused >= 3 && refused < TRICKY.len() / 2,
+        "{refused} refused"
+    );
+    // The same names on a container that does not fold case.
+    let target = crate::write::testkit::wsl_copy("cs", "names-cs");
+    let mut w = ContainerWriter::open(target.clone()).unwrap();
+    let oid = w.fs_oids()[0];
+    for name in TRICKY {
+        let r = w.operate(oid, NOW, |op| {
+            op.create_dir(NodeId(ROOT_ID), name, None, &NewTimes::default())
+        });
+        assert!(
+            matches!(r, Ok(_) | Err(Error::InvalidName { .. })),
+            "{name:?}: {r:?}"
+        );
+    }
+    w.commit(false).unwrap();
+    assert_eq!(crate::write::testkit::apfsck_wsl("names-cs"), "");
+}
+
+/// Which fold does Apple's table follow? Each (name, variant) pair makes a
+/// folder through the real path with that fold; `apfsck` says which match.
+#[test]
+#[ignore = "an experiment: needs apfsck in WSL"]
+fn real_fold_variants() {
+    let names = [
+        "\u{1f80}",
+        "\u{1fb3}\u{301}",
+        "\u{1c90}",
+        "\u{104b0}",
+        "\u{1e900}",
+        "\u{13a0}",
+        "\u{ab70}",
+        "\u{a7ae}",
+        "\u{a7b8}",
+        "\u{a7ba}",
+        "\u{a7c2}",
+        "\u{10d50}",
+        "\u{2c2f}",
+        "\u{1c89}",
+        "\u{a7b6}",
+        "\u{1e921}",
+        "\u{1f88}",
+        "\u{1fbc}",
+        "\u{3a3}",
+        "\u{1e9e}",
+        "\u{345}x",
+        "\u{1e09}",
+        "\u{1d6}",
+        "\u{1ebf}",
+    ];
+    let only = std::env::var("FOLD_ONLY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok());
+    let mut report = String::new();
+    for (i, name) in names
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| only.is_none_or(|o| o == *i))
+    {
+        let mut ok = Vec::new();
+        for (v, vn) in hash::test_variant::NAMES.iter().enumerate() {
+            hash::test_variant::set(Some(v as u8));
+            let t = Sparse::fixture();
+            let mut w = ContainerWriter::open(t.clone()).unwrap();
+            mkdir(&mut w, NodeId(ROOT_ID), name).unwrap();
+            w.commit(false).unwrap();
+            hash::test_variant::set(None);
+            let out = t.apfsck_in_wsl(&format!("a4-fold-{i}-{vn}.img"));
+            if out.is_empty() {
+                ok.push(*vn);
+            }
+        }
+        report.push_str(&format!(
+            "{:x?} -> {ok:?}\n",
+            name.chars().map(|c| c as u32).collect::<Vec<_>>()
+        ));
+    }
+    println!("{report}");
+}
+
+mod the_checker_notices {
+    use super::*;
+
+    fn errors_after(f: impl FnOnce(&mut Op<'_>) -> Result<()>) -> Vec<String> {
+        let t = Sparse::fixture();
+        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let root = NodeId(ROOT_ID);
+        w.operate(1026, NOW, |op| {
+            op.create_file(
+                root,
+                "f",
+                &mut &pattern(9000, 1)[..],
+                9000,
+                &NewTimes::default(),
+                None,
+                &mut |_| ControlFlow::Continue(()),
+            )?;
+            op.create_dir(root, "d", None, &NewTimes::default())?;
+            f(op)
+        })
+        .unwrap();
+        w.commit(false).unwrap();
+        crate::check::check(t).unwrap().errors
+    }
+
+    #[test]
+    fn a_good_volume_is_clean() {
+        assert_eq!(errors_after(|_| Ok(())), Vec::<String>::new());
+    }
+
+    #[test]
+    fn wrong_counts_children_hashes_and_references() {
+        let has = |errs: &[String], what: &str| errs.iter().any(|e| e.contains(what));
+        let e = errors_after(|op| {
+            op.sb_add(SB_NUM_FILES, 2);
+            Ok(())
+        });
+        assert!(has(&e, "the volume says it has 3 files"), "{e:?}");
+        let e = errors_after(|op| {
+            let mut ino = op.need_inode(ROOT_ID)?;
+            ino.set_nchildren(7);
+            op.put_inode(ROOT_ID, &ino, PutMode::Replace)
+        });
+        assert!(has(&e, "nchildren is 7"), "{e:?}");
+        let e = errors_after(|op| {
+            let k = hash::drec_key(ROOT_ID, "bad", op.vol.rules);
+            let mut k2 = k.clone();
+            k2[8..12].copy_from_slice(&(hash::len_and_hash("other", true)).to_le_bytes());
+            op.fs_put(&k2, &drec_value(4242, NOW, 8), PutMode::Insert)
+        });
+        assert!(has(&e, "the name hash"), "{e:?}");
+        assert!(has(&e, "does not exist"), "{e:?}");
+        // An extent reference with the wrong count.
+        let e = errors_after(|op| {
+            let ino = op.need_inode(16)?;
+            let ext = op.file_extents(ino.private_id())?;
+            let r = crate::write::files::ExtRef {
+                start: ext[0].paddr,
+                len: ext[0].len / 4096,
+                kind: 1,
+                owner: 16,
+                refcnt: 2,
+            };
+            op.extref_put(&r.key(), &r.value(), PutMode::Replace)
+        });
+        assert!(has(&e, "it counts 2 references"), "{e:?}");
+    }
+}
+
+fn long_name(i: usize, pad: usize) -> String {
+    format!("n{i:05}-{}", "x".repeat(pad))
+}
+
+#[test]
+fn a_big_folder_splits_and_shrinks_and_every_file_is_still_there() {
+    let t = Sparse::fixture();
+    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let root = NodeId(ROOT_ID);
+    let dir = mkdir(&mut w, root, "big").unwrap();
+    let mut ids = Vec::new();
+    for i in 0..500 {
+        ids.push(
+            put(
+                &mut w,
+                dir,
+                &long_name(i, 100 + i % 120),
+                &pattern(i % 700, i as u8),
+            )
+            .unwrap(),
+        );
+    }
+    w.commit(false).unwrap();
+    checked(&t);
+    let fs = reader_fs(&t);
+    for i in [0usize, 1, 249, 499] {
+        assert_eq!(
+            fs.lookup(dir, &long_name(i, 100 + i % 120)).unwrap(),
+            Some(ids[i])
+        );
+        assert_eq!(read_all(&fs, ids[i]), pattern(i % 700, i as u8));
+    }
+    for i in (0..500).filter(|i| i % 7 != 0) {
+        w.operate(1026, NOW, |op| op.remove(ids[i])).unwrap();
+    }
+    w.commit(false).unwrap();
+    checked(&t);
+    let fs = reader_fs(&t);
+    assert_eq!(fs.lookup(dir, &long_name(7, 107)).unwrap(), Some(ids[7]));
+    assert_eq!(fs.lookup(dir, &long_name(8, 108)).unwrap(), None);
+}
+
+#[test]
+#[ignore = "needs apfsck in WSL"]
+fn real_big_folder_on_both_kinds_of_container() {
+    for (base, tag) in [("s64M", "ci"), ("cs", "cs")] {
+        let target = crate::write::testkit::wsl_copy(base, &format!("bulk-{tag}"));
+        let mut w = ContainerWriter::open(target.clone()).unwrap();
+        let oid = w.fs_oids()[0];
+        let root = NodeId(ROOT_ID);
+        let mk = |w: &mut ContainerWriter, p: NodeId, n: &str, data: &[u8]| {
+            w.operate(oid, NOW, |op| {
+                op.create_file(
+                    p,
+                    n,
+                    &mut &data[..],
+                    data.len() as u64,
+                    &NewTimes::default(),
+                    None,
+                    &mut |_| ControlFlow::Continue(()),
+                )
+            })
+            .unwrap()
+        };
+        let dir = w
+            .operate(oid, NOW, |op| {
+                op.create_dir(root, "big", None, &NewTimes::default())
+            })
+            .unwrap();
+        let mut ids = Vec::new();
+        for i in 0..600 {
+            ids.push(mk(
+                &mut w,
+                dir,
+                &long_name(i, 80 + i % 150),
+                &pattern(i % 300, 1),
+            ));
+        }
+        w.commit(false).unwrap();
+        assert_eq!(
+            crate::write::testkit::apfsck_wsl(&format!("bulk-{tag}")),
+            "",
+            "{tag}: after the creates"
+        );
+        for i in (0..600).filter(|i| i % 9 != 0) {
+            w.operate(oid, NOW, |op| op.remove(ids[i])).unwrap();
+        }
+        w.commit(false).unwrap();
+        assert_eq!(
+            crate::write::testkit::apfsck_wsl(&format!("bulk-{tag}")),
+            "",
+            "{tag}: after the removes"
+        );
+        let r = crate::check::check(target).unwrap();
+        assert!(r.is_clean(), "{:?}", r.errors);
+    }
+}
+
+#[test]
+fn a_tree_with_a_flag_this_writer_does_not_know_is_refused() {
+    let t = Sparse::fixture();
+    // The file-system tree's root: a B-tree root of subtype 0xE.
+    let root = (0..300u64)
+        .find(|&b| {
+            crate::object::ObjHeader::read(&t.block(b))
+                .is_some_and(|h| h.type_and_flags & 0xFFFF == 2 && h.subtype == 0xE)
+        })
+        .unwrap();
+    let mut blk = t.block(root);
+    let at = blk.len() - 40;
+    blk[at..at + 4].copy_from_slice(&(0x200u32 | 0x40 | 0x10 | 0x4).to_le_bytes());
+    crate::object::seal(&mut blk);
+    t.set_block(root, &blk);
+    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let e = mkdir(&mut w, NodeId(ROOT_ID), "x");
+    assert!(
+        matches!(&e, Err(Error::ReadOnly { reason }) if reason.contains("newer macOS")),
+        "{e:?}"
     );
 }

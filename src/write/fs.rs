@@ -86,6 +86,35 @@ pub(crate) struct VolState {
     pub mutations: u64,
 }
 
+/// Offsets of `apfs_modified_by[8]` (48 bytes each: id, time, last xid).
+const SB_MODIFIED_BY: usize = 320;
+const MODIFIED_BY_LEN: usize = 48;
+const MODIFIED_BY_COUNT: usize = 8;
+/// What the newest entry's id starts with when this writer made it.
+const WRITER_ID: &str = "disk-atlas";
+
+/// Records that this writer changed the volume at `xid`: the newest entry of
+/// the history is ours (updated in place when it already is, else the older
+/// ones shift down and the oldest is dropped, as every APFS implementation
+/// does), and the modification time moves (design §6.1).
+pub(crate) fn stamp_modified(sb: &mut [u8], xid: u64, now_ns: u64) {
+    let at = SB_MODIFIED_BY;
+    let ours = sb.get(at..at + WRITER_ID.len()) == Some(WRITER_ID.as_bytes());
+    if !ours {
+        sb.copy_within(
+            at..at + MODIFIED_BY_LEN * (MODIFIED_BY_COUNT - 1),
+            at + MODIFIED_BY_LEN,
+        );
+        sb[at..at + MODIFIED_BY_LEN].fill(0);
+        let id = format!("{WRITER_ID} {}", env!("CARGO_PKG_VERSION"));
+        let n = id.len().min(31);
+        sb[at..at + n].copy_from_slice(&id.as_bytes()[..n]);
+    }
+    sb[at + 32..at + 40].copy_from_slice(&now_ns.to_le_bytes());
+    sb[at + 40..at + 48].copy_from_slice(&xid.to_le_bytes());
+    sb[SB_LAST_MOD..SB_LAST_MOD + 8].copy_from_slice(&now_ns.to_le_bytes());
+}
+
 pub(crate) fn rules_of(sb: &[u8]) -> NameRules {
     let flags = le_u64(sb, SB_INCOMPAT).unwrap_or(0);
     NameRules {
@@ -371,7 +400,7 @@ impl Op<'_> {
 
     /// Fails before any change when `name` cannot be created in `parent`.
     pub(crate) fn check_new_name(&mut self, parent: u64, name: &str) -> Result<()> {
-        if let Some(why) = hash::name_problem(name) {
+        if let Some(why) = hash::name_problem(name, self.vol.rules) {
             return Err(Error::InvalidName { reason: why.into() });
         }
         if !self.vol.rules.hashed {

@@ -251,29 +251,6 @@ fn pair(k: &[u8]) -> (u64, u64) {
     (le_u64(k, 0).unwrap_or(0), le_u64(k, 8).unwrap_or(0))
 }
 
-/// Object ids first, then the record type (the high bits of the first word),
-/// then what the type sorts by: a directory record's name hash and name, a
-/// file extent's logical address. Other types are taken as ordered when they
-/// differ (unit A4 refines this with the real comparator).
-fn fs_order(a: &[u8], b: &[u8]) -> Ordering {
-    let key = |k: &[u8]| {
-        let w = le_u64(k, 0).unwrap_or(0);
-        (w & TYPE_MASK_60, w >> 60)
-    };
-    let (ka, kb) = (key(a), key(b));
-    if ka != kb {
-        return ka.cmp(&kb);
-    }
-    match ka.1 {
-        9 => {
-            (le_u32(a, 8).unwrap_or(0), a.get(12..)).cmp(&(le_u32(b, 8).unwrap_or(0), b.get(12..)))
-        }
-        8 => le_u64(a, 8).cmp(&le_u64(b, 8)),
-        _ if a == b => Ordering::Equal,
-        _ => Ordering::Less,
-    }
-}
-
 /// Checks the container in `source`.
 pub fn check(source: Arc<dyn BlockSource>) -> Result<CheckReport> {
     let container = Container::open(source.clone())?;
@@ -459,21 +436,25 @@ fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
     };
     // The file-system tree (virtual): structure and the order of its keys.
     let root_oid = le_u64(&sb, 136).unwrap_or(0);
+    let hashed = le_u64(&sb, 56).unwrap_or(0) & 0x9 != 0;
+    let mut fs_records = None;
+    let mut extref_records = Vec::new();
     match om.lookup(c.blocks, root_oid, xid) {
         Ok(Some(m)) => {
             // Its nodes are among the volume's mapped objects (reached above), so
             // the walk only checks them.
             c.mark = false;
-            c.tree(
+            let w = c.tree(
                 "file-system tree",
                 m.paddr,
                 root_oid,
                 Layout::Variable,
                 SUBTYPE_FSTREE,
                 Some((&om, xid)),
-                &fs_order,
-                false,
+                &|a, b| crate::write::recs::fs_cmp(a, b, hashed),
+                true,
             );
+            fs_records = Some(w.records);
             c.mark = true;
         }
         _ => c.err(format!("volume {oid}: the file-system tree is not mapped")),
@@ -493,6 +474,7 @@ fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
             },
             true,
         );
+        extref_records = w.records.clone();
         for (k, v) in &w.records {
             if le_u64(k, 0).unwrap_or(0) >> 60 == 2 {
                 let start = le_u64(k, 0).unwrap_or(0) & TYPE_MASK_60;
@@ -504,6 +486,7 @@ fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
             }
         }
     }
+    let mut snapshots = false;
     let snap = le_u64(&sb, 152).unwrap_or(0);
     if snap != 0 {
         let w = c.tree(
@@ -520,10 +503,25 @@ fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
             true,
         );
         if !w.records.is_empty() {
+            snapshots = true;
             c.err(
                 "the volume has snapshots: the blocks they alone reach are not accounted (A6)"
                     .into(),
             );
+        }
+    }
+    if let Some(fs) = fs_records {
+        let mut errors = Vec::new();
+        crate::check_records::check_records(
+            &sb,
+            &fs,
+            &extref_records,
+            u64::from(c.blocks.block_size),
+            snapshots,
+            &mut errors,
+        );
+        for e in errors {
+            c.err(format!("volume {oid}: {e}"));
         }
     }
 }

@@ -548,7 +548,7 @@ impl Op<'_> {
         if id < 16 {
             return Err(read_only("The volume's own folders cannot be renamed"));
         }
-        if let Some(why) = hash::name_problem(new_name) {
+        if let Some(why) = hash::name_problem(new_name, self.vol.rules) {
             return Err(Error::InvalidName { reason: why.into() });
         }
         let mut ino = self.need_inode(id)?;

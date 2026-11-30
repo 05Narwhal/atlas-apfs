@@ -48,6 +48,9 @@ use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 
 /// `BTREE_KV_NONALIGNED`: keys and values need not start on 8-byte boundaries.
 const BTREE_KV_NONALIGNED: u32 = 0x40;
+/// Every `BTREE_*` flag the Reference names (0x1 to 0x100); a tree with
+/// another bit set was written by a macOS that knows more than this writer.
+const KNOWN_TREE_FLAGS: u32 = 0x1FF;
 /// `BTREE_HASHED` and `BTREE_NOHEADER`: sealed-volume trees, never written here.
 const BTREE_UNWRITABLE: u32 = 0x80 | 0x100;
 /// The table of contents grows in steps of this many entries
@@ -193,6 +196,11 @@ impl TreeWriter {
             && (info.key_size != u32::from(key) || info.value_size != u32::from(value))
         {
             return Err(corrupt(structure, root, "tree key or value size"));
+        }
+        if info.flags & !KNOWN_TREE_FLAGS != 0 {
+            return Err(Error::ReadOnly {
+                reason: "Written by a newer macOS than Disk Atlas knows".into(),
+            });
         }
         if info.flags & BTREE_UNWRITABLE != 0 {
             return Err(Error::unsupported(

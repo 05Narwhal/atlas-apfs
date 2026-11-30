@@ -60,6 +60,10 @@ pub(crate) struct NameRules {
 
 /// The folded form of `name`: what the hash and the duplicate check use.
 pub(crate) fn folded(name: &str, case_fold: bool) -> String {
+    #[cfg(test)]
+    if let Some(v) = test_variant::get() {
+        return test_variant::fold(name, case_fold, v);
+    }
     if case_fold {
         let d: String = name.nfd().collect();
         default_case_fold_str(&d).nfd().collect()
@@ -70,8 +74,13 @@ pub(crate) fn folded(name: &str, case_fold: bool) -> String {
 
 /// The 22-bit hash of the folded name.
 pub(crate) fn name_hash(name: &str, case_fold: bool) -> u32 {
+    hash_text(&folded(name, case_fold))
+}
+
+/// The hash of text that is already folded.
+pub(crate) fn hash_text(text: &str) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for c in folded(name, case_fold).chars() {
+    for c in text.chars() {
         for b in u32::from(c).to_le_bytes() {
             crc = CRC[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
         }
@@ -129,8 +138,25 @@ pub(crate) fn cmp_drec(a: &[u8], b: &[u8], hashed: bool) -> Ordering {
     name(a).cmp(&name(b))
 }
 
+/// Letters whose case folding came after the table macOS hashes with
+/// (measured with `apfsck`: Unicode 9 letters fold, from U+A7B8 on, Unicode
+/// 11 and later, they do not).
+const NEWER_CASE: [std::ops::RangeInclusive<u32>; 5] = [
+    0x1C89..=0x1C8A,
+    0x1C90..=0x1CBF,
+    0x2C2F..=0x2C2F,
+    0x2C5F..=0x2C5F,
+    0xA7B8..=0xA7FF,
+];
+/// More letters of newer scripts with case (Garay).
+const NEWER_CASE_PLANE1: std::ops::RangeInclusive<u32> = 0x10D50..=0x10D85;
+/// The polytonic Greek block: `apfsck` hashes U+1F80 as if its first part
+/// were not decomposed, which is not NFD; until that is understood such names
+/// are refused rather than hashed wrongly.
+const GREEK_EXTENDED: std::ops::RangeInclusive<u32> = 0x1F00..=0x1FFF;
+
 /// Why a name cannot be stored (design §6.2), or `None` when it can.
-pub(crate) fn name_problem(name: &str) -> Option<&'static str> {
+pub(crate) fn name_problem(name: &str, rules: NameRules) -> Option<&'static str> {
     if name.is_empty() {
         Some("A name cannot be empty")
     } else if name.len() + 1 > MAX_NAME_BYTES {
@@ -139,8 +165,64 @@ pub(crate) fn name_problem(name: &str) -> Option<&'static str> {
         Some("A name cannot contain a slash or a NUL")
     } else if name == "." || name == ".." {
         Some("A name cannot be . or ..")
+    } else if rules.hashed && name.chars().any(|c| GREEK_EXTENDED.contains(&(c as u32))) {
+        Some("Names with polytonic Greek letters cannot be written to this volume yet")
+    } else if rules.case_fold
+        && name.chars().any(|c| {
+            let u = c as u32;
+            NEWER_CASE.iter().any(|r| r.contains(&u)) || NEWER_CASE_PLANE1.contains(&u)
+        })
+    {
+        Some(
+            "This name has letters whose case macOS folds differently: it cannot be written to this volume",
+        )
     } else {
         None
+    }
+}
+
+/// Test-only switch between candidate folds, for the experiment that found
+/// out which one Apple's table follows.
+#[cfg(test)]
+pub(crate) mod test_variant {
+    use super::{UnicodeNormalization, default_case_fold_str};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    static VARIANT: AtomicU8 = AtomicU8::new(0);
+    pub fn set(v: Option<u8>) {
+        VARIANT.store(v.map_or(0, |v| v + 1), Ordering::SeqCst);
+    }
+    pub fn get() -> Option<u8> {
+        VARIANT.load(Ordering::SeqCst).checked_sub(1)
+    }
+    pub const NAMES: [&str; 5] = [
+        "nfd-fold-nfd",
+        "fold-nfd",
+        "nfd-only",
+        "fold-only",
+        "one-level",
+    ];
+    pub fn fold(n: &str, case_fold: bool, v: u8) -> String {
+        if !case_fold {
+            return n.nfd().collect();
+        }
+        match v {
+            0 => default_case_fold_str(&n.nfd().collect::<String>())
+                .nfd()
+                .collect(),
+            1 => default_case_fold_str(n).nfd().collect(),
+            2 => n.nfd().collect(),
+            4 => n
+                .chars()
+                .flat_map(|c| match c {
+                    '\u{1e09}' => vec!['\u{e7}', '\u{301}'],
+                    '\u{1d6}' => vec!['\u{fc}', '\u{304}'],
+                    '\u{1ebf}' => vec!['\u{ea}', '\u{301}'],
+                    c => c.to_string().nfd().collect(),
+                })
+                .collect(),
+            _ => default_case_fold_str(n),
+        }
     }
 }
 
@@ -171,12 +253,25 @@ mod tests {
 
     #[test]
     fn names_are_checked() {
-        assert!(name_problem("a").is_none());
-        assert!(name_problem(&"x".repeat(254)).is_none());
-        assert!(name_problem(&"x".repeat(255)).is_some());
-        for bad in ["", ".", "..", "a/b", "a\0b"] {
-            assert!(name_problem(bad).is_some(), "{bad:?}");
+        let r = NameRules {
+            hashed: true,
+            case_fold: true,
+        };
+        assert!(name_problem("a", r).is_none());
+        assert!(name_problem(&"x".repeat(254), r).is_none());
+        assert!(name_problem(&"x".repeat(255), r).is_some());
+        for bad in [
+            "", ".", "..", "a/b", "a\0b", "\u{1f80}", "\u{1c90}", "\u{a7ba}",
+        ] {
+            assert!(name_problem(bad, r).is_some(), "{bad:?}");
         }
+        // Without a fold the newer letters hash like any other.
+        let s = NameRules {
+            hashed: true,
+            case_fold: false,
+        };
+        assert!(name_problem("\u{1c90}", s).is_none());
+        assert!(name_problem("\u{1f80}", s).is_some());
     }
 
     #[test]

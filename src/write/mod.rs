@@ -17,3 +17,4 @@ pub(crate) mod spaceman;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub(crate) mod tx;
+pub(crate) mod volume;

@@ -215,3 +215,79 @@ pub(crate) fn apfsck(path: &std::path::Path) -> String {
         String::from_utf8_lossy(&out.stderr)
     )
 }
+
+/// Where the images for the outside checker go: inside WSL (reading a
+/// 64 MiB file over the Windows drive share costs seconds, a sparse file
+/// written over the WSL share costs milliseconds).
+const WSL_DIR: &str = "//wsl.localhost/kali-linux/home/julian/a4";
+
+impl Sparse {
+    /// Writes the target into WSL's `~/a4/<name>` and runs `apfsck` on it.
+    /// Any output is a failure.
+    pub fn apfsck_in_wsl(&self, name: &str) -> String {
+        let p = std::path::PathBuf::from(format!("{WSL_DIR}/{name}"));
+        self.dump(&p).expect("write the image into WSL");
+        let out = std::process::Command::new("wsl")
+            .args([
+                "-d",
+                "kali-linux",
+                "--",
+                "timeout",
+                "15",
+                "apfsck",
+                &format!("/home/julian/a4/{name}"),
+            ])
+            .output()
+            .expect("wsl runs");
+        format!(
+            "{}{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            if out.status.code() == Some(124) {
+                "apfsck timed out
+"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// A fresh copy of `~/a1/<base>.img` as `~/a4/<name>.img`, opened for
+/// writing over the WSL share (for the images too big to hold in memory).
+pub(crate) fn wsl_copy(base: &str, name: &str) -> Arc<dyn BlockTarget> {
+    let st = std::process::Command::new("wsl")
+        .args([
+            "-d",
+            "kali-linux",
+            "--",
+            "cp",
+            "--sparse=always",
+            &format!("/home/julian/a1/{base}.img"),
+            &format!("/home/julian/a4/{name}.img"),
+        ])
+        .status()
+        .expect("wsl runs");
+    assert!(st.success(), "copying {base}");
+    let path = format!("{WSL_DIR}/{name}.img");
+    Arc::new(atlas_fs_core::io::file::FileTarget::open(std::path::Path::new(&path)).unwrap())
+}
+
+/// `apfsck` on `~/a4/<name>.img` (any output is a failure).
+pub(crate) fn apfsck_wsl(name: &str) -> String {
+    let out = std::process::Command::new("wsl")
+        .args([
+            "-d",
+            "kali-linux",
+            "--",
+            "apfsck",
+            &format!("/home/julian/a4/{name}.img"),
+        ])
+        .output()
+        .expect("wsl runs");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}

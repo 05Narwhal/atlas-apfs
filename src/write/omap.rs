@@ -117,6 +117,12 @@ impl OmapWriter {
         let tree_type = le_u32(&phys, OM_TREE_TYPE).ok_or_else(short)?;
         let tree_oid = le_u64(&phys, OM_TREE_OID).ok_or_else(short)?;
         let newest_snap = le_u64(&phys, OM_MOST_RECENT_SNAP).ok_or_else(short)?;
+        // `OMAP_MANUALLY_MANAGED`, the three encryption flags, `OMAP_CRYPTO_GENERATION`.
+        if flags & !0x1F != 0 {
+            return Err(Error::ReadOnly {
+                reason: "Written by a newer macOS than Disk Atlas knows".into(),
+            });
+        }
         if flags & OM_CRYPTO_FLAGS != 0 {
             return Err(Error::unsupported("an object map that is being encrypted"));
         }

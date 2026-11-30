@@ -591,6 +591,12 @@ impl ContainerWriter {
             vol.sb[SB_OMAP_OID..SB_OMAP_OID + 8].copy_from_slice(&vol.omap.paddr().to_le_bytes());
             vol.sb[SB_EXTREF_OID..SB_EXTREF_OID + 8]
                 .copy_from_slice(&vol.extref.root_id().to_le_bytes());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_nanos()).ok())
+                .unwrap_or(0);
+            super::fs::stamp_modified(&mut vol.sb, xid, now);
             let sb = vol.sb.clone();
             // The deltas are in the superblock now.
             vol.delta = BlockDelta::default();

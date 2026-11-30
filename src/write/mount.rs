@@ -9,9 +9,11 @@
 //! Each volume it holds says whether it may be written, and why not.
 //! Nothing is written until a transaction commits.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::tx::{ContainerWriter, read_only};
+use super::volume::{Shared, VolumeWrite};
 use crate::bytes::le_u64;
 use crate::check::{CheckReport, check};
 use crate::volume::{ApfsSuperblock, check_features};
@@ -37,8 +39,7 @@ pub struct WriteVolume {
 
 /// An APFS container opened for writing.
 pub struct ApfsWrite {
-    inner: Arc<Mutex<ContainerWriter>>,
-    target: Arc<dyn BlockTarget>,
+    shared: Arc<Shared>,
     volumes: Vec<WriteVolume>,
 }
 
@@ -66,8 +67,11 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> R
         });
     }
     Ok(ApfsWrite {
-        inner: Arc::new(Mutex::new(w)),
-        target,
+        shared: Arc::new(Shared {
+            writer: Mutex::new(w),
+            target,
+            closed: AtomicBool::new(false),
+        }),
         volumes,
     })
 }
@@ -130,9 +134,18 @@ impl ApfsWrite {
         }
     }
 
-    /// Commits and ends the mount.
+    /// Commits and ends the mount: the volumes taken from it refuse further writes.
     pub fn close(self) -> Result<()> {
+        self.shared.closed.store(true, Ordering::Release);
         self.lock().commit(false).map(|_| ())
+    }
+
+    /// The volume number `index` (see [`Self::volumes`]) as a file system
+    /// that can be written. A volume the container refuses says why.
+    pub fn volume(&self, index: usize) -> Result<Arc<VolumeWrite>> {
+        self.require_writable(index)?;
+        let oid = self.volumes[index].oid;
+        VolumeWrite::open(Arc::clone(&self.shared), index, oid)
     }
 
     /// Runs our checker on the container as it is on the disk now.
@@ -141,11 +154,11 @@ impl ApfsWrite {
     }
 
     fn target_as_source(&self) -> Arc<dyn atlas_fs_core::io::block::BlockSource> {
-        self.target.clone()
+        self.shared.target.clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ContainerWriter> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shared.lock()
     }
 
     /// Used by the operations (unit A4): the refusal of a volume as an error.
