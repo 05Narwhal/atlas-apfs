@@ -28,9 +28,9 @@ use crate::records::{DT_REG, FEXT_LEN_MASK};
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{NewTimes, NodeId};
 
-/// Records a clone may copy: four files' worth of the extent cap, a size the
-/// timing test commits (past this the caller copies the bytes instead).
-const MAX_CLONE_RECORDS: usize = 16_384;
+/// Records a clone may copy: one file's extent cap, the size the timing test
+/// commits (past this the caller copies the bytes instead).
+const MAX_CLONE_RECORDS: usize = 4_096;
 
 fn bad(what: &'static str) -> Error {
     Error::Corrupt(Corruption::new(

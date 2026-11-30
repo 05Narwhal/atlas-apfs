@@ -363,3 +363,23 @@ fn timing_a_clone_against_a_copy() {
     assert_eq!(read_all(&fs, copy).len(), read_all(&fs, sp).len());
     assert_eq!(read_all(&fs, bc), big);
 }
+
+#[test]
+fn an_extent_without_a_record_on_a_volume_without_snapshots_is_damage() {
+    // The pointer lands on free blocks inside the container; there is no
+    // snapshot that could hold them, so neither a clone nor a removal may
+    // invent a record for them.
+    let (t, mut w, _d, a) = setup();
+    w.operate(1026, NOW, |op| {
+        let own = op.need_inode(a.0)?.private_id();
+        let k = extent_key(own, 0);
+        let mut v = op.fs_get(&k)?.unwrap();
+        v[8..16].copy_from_slice(&12_000u64.to_le_bytes());
+        op.fs_put(&k, &v, PutMode::Replace)
+    })
+    .unwrap();
+    assert!(clone_of(&mut w, a, NodeId(ROOT_ID), "c").is_err());
+    assert!(w.operate(1026, NOW, |op| op.remove(a)).is_err());
+    w.abort().unwrap();
+    checked(&t);
+}

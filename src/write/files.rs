@@ -184,6 +184,15 @@ impl Op<'_> {
         self.extref_adjust(paddr, blocks, 1)
     }
 
+    /// A range with no live reference record is a snapshot's only on a volume
+    /// that has snapshots; on any other it is damage, and nothing is made up.
+    fn need_snapshot(&self) -> Result<()> {
+        if self.vol.omap.newest_snapshot() == 0 {
+            return Err(bad("a data extent without a reference record"));
+        }
+        Ok(())
+    }
+
     /// Checks, before any change, that sharing `[paddr, paddr + blocks)` once
     /// more stays inside what the records can count.
     pub(crate) fn extref_check_share(&mut self, paddr: u64, blocks: u64) -> Result<()> {
@@ -204,7 +213,10 @@ impl Op<'_> {
                     at = r.end();
                 }
                 // No live record: a snapshot holds the range (see `extref_adjust`).
-                None => at = self.extref_next_start(at)?.map_or(end, |n| n.min(end)),
+                None => {
+                    self.need_snapshot()?;
+                    at = self.extref_next_start(at)?.map_or(end, |n| n.min(end));
+                }
             }
         }
         Ok(())
@@ -231,6 +243,7 @@ impl Op<'_> {
         let mut at = paddr;
         while at < end {
             let Some(rec) = self.extref_last_le(at)?.filter(|r| r.end() > at) else {
+                self.need_snapshot()?;
                 let next = self.extref_next_start(at)?.map_or(end, |n| n.min(end));
                 #[cfg(test)]
                 if FREE_UNCOVERED.with(std::cell::Cell::get) && delta < 0 {

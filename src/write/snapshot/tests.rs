@@ -228,6 +228,36 @@ fn real_the_scenario_passes_apfsck_and_a_broken_one_does_not() {
     assert_ne!(out, "", "apfsck is blind to blocks freed under a snapshot");
 }
 
+/// The clone and removal orders of a file born before a snapshot, under `apfsck`.
+#[test]
+#[ignore = "needs apfsck in WSL"]
+fn real_clones_of_pre_snapshot_data_pass_apfsck() {
+    for clone_first in [true, false] {
+        let (t, mut w, ids, _xid) = with_snapshot();
+        let root = NodeId(ROOT_ID);
+        let c = w
+            .operate(1026, NOW, |op| op.clone_file(ids[1], root, "c"))
+            .unwrap();
+        w.commit(false).unwrap();
+        assert_eq!(t.apfsck_in_wsl("a6-preclone-1.img"), "", "after the clone");
+        let order = if clone_first {
+            [c, ids[1]]
+        } else {
+            [ids[1], c]
+        };
+        for (i, n) in order.into_iter().enumerate() {
+            w.operate(1026, NOW, |op| op.remove(n)).unwrap();
+            w.commit(false).unwrap();
+            let out = t.apfsck_in_wsl(&format!("a6-preclone-{}.img", i + 2));
+            assert_eq!(out, "", "after removal {i} (clone first: {clone_first})");
+        }
+        for _ in 0..4 {
+            w.commit(true).unwrap();
+        }
+        assert_eq!(t.apfsck_in_wsl("a6-preclone-9.img"), "", "after the queues");
+    }
+}
+
 /// Which step makes `apfsck` say "bad reference count"? Prints each variant.
 #[test]
 #[ignore = "an experiment: needs apfsck in WSL"]
