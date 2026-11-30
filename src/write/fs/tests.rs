@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Julian A. Loy.
 
 //! The volume operations on the `mkapfs` fixture.
-#![allow(clippy::print_stdout)]
+#![allow(clippy::print_stdout, clippy::single_range_in_vec_init)]
 
 use super::*;
 use crate::write::testkit::Sparse;
@@ -760,13 +760,24 @@ mod crash_cuts {
             names.sort_by(|x, y| x.0.cmp(&y.0));
             for (n, node, kind) in names {
                 let full = format!("{path}/{n}");
+                let mut attrs: Vec<String> = fs
+                    .xattrs(node)
+                    .unwrap()
+                    .into_iter()
+                    .map(|x| format!("{}={}", x.name, x.size))
+                    .collect();
+                attrs.sort();
+                let fork = fs
+                    .open(node, atlas_fs_core::fs::Stream::Resource)
+                    .map_or(0, |s| s.len());
+                let attrs = format!("{attrs:?} fork {fork}");
                 if kind == atlas_fs_core::fs::NodeKind::Directory {
                     dirs.push((node, full.clone()));
-                    out.push_str(&format!("{full}/\n"));
+                    out.push_str(&format!("{full}/ {attrs}\n"));
                 } else {
                     let data = read_all(&fs, node);
                     let sum: u64 = data.iter().map(|&b| u64::from(b)).sum();
-                    out.push_str(&format!("{full} {} {sum}\n", data.len()));
+                    out.push_str(&format!("{full} {} {sum} {attrs}\n", data.len()));
                 }
             }
         }
@@ -862,6 +873,150 @@ mod crash_cuts {
         });
     }
 
+    /// Everything A5 adds: a state with a second name, attributes and a stream.
+    fn linked_state(w: &mut ContainerWriter) -> Vec<NodeId> {
+        let ids = base_state(w);
+        let (d, a) = (ids[0], ids[1]);
+        w.operate(1026, NOW, |op| {
+            op.link(a, d, "a2")?;
+            op.write_xattr(a, "user.small", &mut &b"small"[..], 5, &mut |_| {
+                ControlFlow::Continue(())
+            })?;
+            let big = pattern(30_000, 5);
+            op.write_xattr(a, "user.big", &mut &big[..], big.len() as u64, &mut |_| {
+                ControlFlow::Continue(())
+            })
+        })
+        .unwrap();
+        w.commit(false).unwrap();
+        ids
+    }
+
+    #[test]
+    fn linking_a_second_name() {
+        cuts(base_state, |w, ids| {
+            w.operate(1026, NOW, |op| op.link(ids[1], ids[0], "a2"))
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn linking_a_third_name() {
+        cuts(linked_state, |w, ids| {
+            w.operate(1026, NOW, |op| op.link(ids[1], NodeId(ROOT_ID), "a3"))
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn removing_the_primary_name_of_two() {
+        cuts(linked_state, |w, ids| {
+            w.operate(1026, NOW, |op| op.remove_name(NodeId(ROOT_ID), "a"))
+                .unwrap();
+            let _ = ids;
+        });
+    }
+
+    #[test]
+    fn removing_the_last_name() {
+        cuts(linked_state, |w, ids| {
+            w.operate(1026, NOW, |op| {
+                op.remove_name(NodeId(ROOT_ID), "a")?;
+                op.remove_name(ids[0], "a2")
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn creating_a_symbolic_link() {
+        cuts(base_state, |w, ids| {
+            w.operate(1026, NOW, |op| {
+                op.create_symlink(ids[0], "ln", "../a", &NewTimes::default())
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn writing_a_small_attribute() {
+        cuts(base_state, |w, ids| {
+            w.operate(1026, NOW, |op| {
+                op.write_xattr(ids[1], "user.k", &mut &b"v"[..], 1, &mut |_| {
+                    ControlFlow::Continue(())
+                })
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn writing_a_stream_attribute_and_a_resource_fork() {
+        cuts(base_state, |w, ids| {
+            let big = pattern(90_000, 6);
+            w.operate(1026, NOW, |op| {
+                op.write_xattr(
+                    ids[1],
+                    "user.big",
+                    &mut &big[..],
+                    big.len() as u64,
+                    &mut |_| ControlFlow::Continue(()),
+                )?;
+                op.write_xattr(
+                    ids[1],
+                    "com.apple.ResourceFork",
+                    &mut &big[..5000],
+                    5000,
+                    &mut |_| ControlFlow::Continue(()),
+                )
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn replacing_and_removing_attributes() {
+        cuts(linked_state, |w, ids| {
+            let other = pattern(60_000, 8);
+            w.operate(1026, NOW, |op| {
+                op.write_xattr(
+                    ids[1],
+                    "user.big",
+                    &mut &other[..],
+                    other.len() as u64,
+                    &mut |_| ControlFlow::Continue(()),
+                )?;
+                op.remove_xattr(ids[1], "user.small")
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn creating_a_sparse_file() {
+        cuts(base_state, |w, ids| {
+            let holes = [4096u64..4096 * 12];
+            let len = 4096 * 14;
+            let mut full = pattern(len, 3);
+            full[4096..4096 * 12].fill(0);
+            let mut stripped = full[..4096].to_vec();
+            stripped.extend_from_slice(&full[4096 * 12..]);
+            w.operate(1026, NOW, |op| {
+                op.create_file_holes(
+                    ids[0],
+                    "sparse",
+                    &mut &stripped[..],
+                    len as u64,
+                    &holes,
+                    &NewTimes::default(),
+                    None,
+                    &mut |_| ControlFlow::Continue(()),
+                )
+            })
+            .unwrap();
+        });
+    }
+
     /// A second transaction on the same open writer must not touch what the
     /// first one committed (the `fresh` flags of every tree end with it).
     #[test]
@@ -930,6 +1085,104 @@ mod crash_cuts {
                 .unwrap();
             },
             Some("overwrite"),
+        );
+        let name = |p: &str| Some(p.to_string());
+        let _ = name;
+        cuts_with(
+            linked_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| op.link(ids[1], NodeId(ROOT_ID), "a3"))
+                    .unwrap();
+            },
+            Some("link"),
+        );
+        cuts_with(
+            linked_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| {
+                    op.remove_name(NodeId(ROOT_ID), "a")?;
+                    op.remove_name(ids[0], "a2")
+                })
+                .unwrap();
+            },
+            Some("unlink"),
+        );
+        cuts_with(
+            base_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| {
+                    op.create_symlink(ids[0], "ln", "../a", &NewTimes::default())
+                })
+                .unwrap();
+            },
+            Some("symlink"),
+        );
+        cuts_with(
+            base_state,
+            |w, ids| {
+                let big = pattern(90_000, 6);
+                w.operate(1026, NOW, |op| {
+                    op.write_xattr(
+                        ids[1],
+                        "user.big",
+                        &mut &big[..],
+                        big.len() as u64,
+                        &mut |_| ControlFlow::Continue(()),
+                    )?;
+                    op.write_xattr(
+                        ids[1],
+                        "com.apple.FinderInfo",
+                        &mut &[3u8; 32][..],
+                        32,
+                        &mut |_| ControlFlow::Continue(()),
+                    )?;
+                    op.write_xattr(
+                        ids[1],
+                        "com.apple.ResourceFork",
+                        &mut &big[..5000],
+                        5000,
+                        &mut |_| ControlFlow::Continue(()),
+                    )
+                })
+                .unwrap();
+            },
+            Some("xattr"),
+        );
+        cuts_with(
+            linked_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| {
+                    op.remove_xattr(ids[1], "user.big")?;
+                    op.remove_xattr(ids[1], "user.small")
+                })
+                .unwrap();
+            },
+            Some("rmxattr"),
+        );
+        cuts_with(
+            base_state,
+            |w, ids| {
+                let holes = [4096u64..4096 * 12];
+                let len = 4096 * 14;
+                let mut full = pattern(len, 3);
+                full[4096..4096 * 12].fill(0);
+                let mut stripped = full[..4096].to_vec();
+                stripped.extend_from_slice(&full[4096 * 12..]);
+                w.operate(1026, NOW, |op| {
+                    op.create_file_holes(
+                        ids[0],
+                        "sparse",
+                        &mut &stripped[..],
+                        len as u64,
+                        &holes,
+                        &NewTimes::default(),
+                        None,
+                        &mut |_| ControlFlow::Continue(()),
+                    )
+                })
+                .unwrap();
+            },
+            Some("sparse"),
         );
     }
 }
@@ -1121,4 +1374,125 @@ fn what_the_writer_does_not_know_is_kept_when_an_object_is_rewritten() {
     })
     .unwrap();
     checked(&t);
+}
+
+/// The pinned fold table against `apfsck`: every letter the table folds and
+/// every letter that folds only in newer Unicode, each written as a folder
+/// name on a case-insensitive container (names whose folds meet go to
+/// different images), and `apfsck` recomputes the hash of each. The polytonic
+/// Greek block is the known disagreement and is left out.
+#[test]
+#[ignore = "needs apfsck in WSL"]
+fn real_every_letter_of_the_fold_table_hashes_as_apfsck_does() {
+    use crate::write::fold_table::{FOLD, NEWER_FOLDS};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::Ordering::SeqCst;
+    hash::ALLOW_REFUSED.store(true, SeqCst);
+    let mut letters: Vec<char> = FOLD.iter().filter_map(|e| char::from_u32(e.0)).collect();
+    for &(lo, hi) in NEWER_FOLDS {
+        letters.extend((lo..=hi).filter_map(char::from_u32));
+    }
+    letters.retain(|c| !(0x1F00..=0x1FFF).contains(&(*c as u32)));
+    let mut classes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for c in &letters {
+        let name = c.to_string();
+        classes
+            .entry(hash::folded(&name, true))
+            .or_default()
+            .push(name);
+    }
+    let rounds = classes.values().map(Vec::len).max().unwrap();
+    let image = |names: &[String]| -> String {
+        let t = Sparse::fixture();
+        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        for n in names {
+            mkdir(&mut w, NodeId(ROOT_ID), n).unwrap();
+        }
+        w.commit(false).unwrap();
+        t.apfsck_in_wsl("a5-fold.img")
+    };
+    fn bisect(names: &[String], image: &dyn Fn(&[String]) -> String, bad: &mut Vec<String>) {
+        if names.is_empty() || image(names).is_empty() {
+            return;
+        }
+        if names.len() == 1 {
+            bad.push(names[0].clone());
+            return;
+        }
+        let (a, b) = names.split_at(names.len() / 2);
+        bisect(a, image, bad);
+        bisect(b, image, bad);
+    }
+    let mut bad = Vec::new();
+    for k in 0..rounds {
+        let names: Vec<String> = classes.values().filter_map(|v| v.get(k).cloned()).collect();
+        bisect(&names, &image, &mut bad);
+    }
+    hash::ALLOW_REFUSED.store(false, SeqCst);
+    assert!(
+        bad.is_empty(),
+        "{} letters hash differently from apfsck: {:?}",
+        bad.len(),
+        bad.iter()
+            .map(|n| format!("U+{:04X}", n.chars().next().unwrap() as u32))
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "{} letters in {rounds} images, all as apfsck",
+        letters.len()
+    );
+}
+
+/// Controls for the test above: the same images with the wrong fold must fail
+/// (or its silence means nothing), for the folded letters and for the newer ones.
+#[test]
+#[ignore = "needs apfsck in WSL"]
+fn real_the_fold_table_test_is_sensitive_to_a_wrong_fold() {
+    use std::sync::atomic::Ordering::SeqCst;
+    hash::ALLOW_REFUSED.store(true, SeqCst);
+    let image = |names: &[&str]| -> String {
+        let t = Sparse::fixture();
+        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        for n in names {
+            mkdir(&mut w, NodeId(ROOT_ID), n).unwrap();
+        }
+        w.commit(false).unwrap();
+        t.apfsck_in_wsl("a5-fold-control.img")
+    };
+    // Letters that fold: with no fold at all the hash is wrong.
+    hash::test_variant::set(Some(2));
+    assert!(!image(&["A", "\u{df}", "\u{104b0}"]).is_empty(), "no fold");
+    hash::test_variant::set(None);
+    assert_eq!(image(&["A", "\u{df}", "\u{104b0}"]), "");
+    // Letters that fold in Unicode 11 and later: as if folded, the hash is wrong.
+    for later in [
+        "\u{a7b8}",
+        "\u{1c90}",
+        "\u{16e40}",
+        "\u{10570}",
+        "\u{10d50}",
+    ] {
+        let name: String = later.to_string();
+        let lower: String = name.chars().flat_map(char::to_lowercase).collect();
+        assert_ne!(name, lower, "{later:?}");
+        let t = Sparse::fixture();
+        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        w.operate(1026, NOW, |op| {
+            let id = op.create_dir(NodeId(ROOT_ID), "tmp", None, &NewTimes::default())?;
+            // The record of `name` keyed by the hash of its lower case form.
+            let mut k = hash::drec_key(ROOT_ID, &name, op.vol.rules);
+            let h = hash::len_and_hash(&lower, true);
+            k[8..12].copy_from_slice(&((h & !0x3FF) | (name.len() as u32 + 1)).to_le_bytes());
+            let mut ino = op.need_inode(id.0)?;
+            ino.set_name(&name);
+            op.put_inode(id.0, &ino, PutMode::Replace)?;
+            op.fs_remove(&hash::drec_key(ROOT_ID, "tmp", op.vol.rules))?;
+            op.fs_put(&k, &drec_value(id.0, NOW, DT_DIR), PutMode::Insert)
+        })
+        .unwrap();
+        w.commit(false).unwrap();
+        let out = t.apfsck_in_wsl("a5-fold-control.img");
+        assert!(!out.is_empty(), "{later:?}: apfsck accepted a folded hash");
+    }
+    hash::ALLOW_REFUSED.store(false, SeqCst);
 }

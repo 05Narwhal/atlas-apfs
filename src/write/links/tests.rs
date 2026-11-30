@@ -418,7 +418,7 @@ fn our_checker_wants_the_inode_to_carry_the_primary_name() {
         op.put_inode(f, &ino, PutMode::Replace)
     }
     let run = |then: Then| crate::check::check(make_then(FULL, then).0).unwrap().errors;
-    let e = run(|op, ids| drop_first(op, ids));
+    let e = run(drop_first);
     assert!(e.iter().any(|m| m.contains("primary name")), "{e:?}");
     let e = run(|op, ids| {
         drop_first(op, ids)?;
@@ -426,7 +426,7 @@ fn our_checker_wants_the_inode_to_carry_the_primary_name() {
     });
     assert!(e.is_empty(), "{e:?}");
     // Two names, the inode carries the second one.
-    let e = run(|op, ids| repoint(op, ids));
+    let e = run(repoint);
     assert!(e.iter().any(|m| m.contains("primary name")), "{e:?}");
 }
 

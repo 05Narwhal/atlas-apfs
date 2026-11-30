@@ -17,7 +17,7 @@
 
 use std::cmp::Ordering;
 
-use caseless::default_case_fold_str;
+use super::fold_table::{FOLD, NEWER_FOLDS};
 use unicode_normalization::UnicodeNormalization;
 
 /// Bits of the hash in `name_len_and_hash`.
@@ -58,6 +58,20 @@ pub(crate) struct NameRules {
     pub case_fold: bool,
 }
 
+/// Full case folding (Unicode's `toCasefold`, the C and F lines of
+/// `CaseFolding.txt`) as of the Unicode version macOS hashes with
+/// ([`super::fold_table::FOLD_VERSION`]).
+pub(crate) fn fold_full(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match FOLD.binary_search_by_key(&(c as u32), |e| e.0) {
+            Ok(i) => out.push_str(FOLD[i].1),
+            Err(_) => out.push(c),
+        }
+    }
+    out
+}
+
 /// The folded form of `name`: what the hash and the duplicate check use.
 pub(crate) fn folded(name: &str, case_fold: bool) -> String {
     #[cfg(test)]
@@ -66,7 +80,7 @@ pub(crate) fn folded(name: &str, case_fold: bool) -> String {
     }
     if case_fold {
         let d: String = name.nfd().collect();
-        default_case_fold_str(&d).nfd().collect()
+        fold_full(&d).nfd().collect()
     } else {
         name.nfd().collect()
     }
@@ -138,25 +152,30 @@ pub(crate) fn cmp_drec(a: &[u8], b: &[u8], hashed: bool) -> Ordering {
     name(a).cmp(&name(b))
 }
 
-/// Letters whose case folding came after the table macOS hashes with
-/// (measured with `apfsck`: Unicode 9 letters fold, from U+A7B8 on, Unicode
-/// 11 and later, they do not).
-const NEWER_CASE: [std::ops::RangeInclusive<u32>; 5] = [
-    0x1C89..=0x1C8A,
-    0x1C90..=0x1CBF,
-    0x2C2F..=0x2C2F,
-    0x2C5F..=0x2C5F,
-    0xA7B8..=0xA7FF,
-];
-/// More letters of newer scripts with case (Garay).
-const NEWER_CASE_PLANE1: std::ops::RangeInclusive<u32> = 0x10D50..=0x10D85;
+/// True when `c` folds in Unicode 16 and not in the table macOS hashes with
+/// (measured with `apfsck`: Unicode 9 and 10 letters fold, from Unicode 11 on
+/// they do not). What a Mac does with them is not measured, so they are refused.
+fn folds_only_in_newer_unicode(c: char) -> bool {
+    let u = c as u32;
+    NEWER_FOLDS.iter().any(|&(lo, hi)| (lo..=hi).contains(&u))
+}
+
 /// The polytonic Greek block: `apfsck` hashes U+1F80 as if its first part
 /// were not decomposed, which is not NFD; until that is understood such names
 /// are refused rather than hashed wrongly.
 const GREEK_EXTENDED: std::ops::RangeInclusive<u32> = 0x1F00..=0x1FFF;
 
+/// Test-only: the experiments that measure the refused letters write them anyway.
+#[cfg(test)]
+pub(crate) static ALLOW_REFUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Why a name cannot be stored (design §6.2), or `None` when it can.
 pub(crate) fn name_problem(name: &str, rules: NameRules) -> Option<&'static str> {
+    #[cfg(test)]
+    let allow = ALLOW_REFUSED.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let allow = false;
     if name.is_empty() {
         Some("A name cannot be empty")
     } else if name.len() + 1 > MAX_NAME_BYTES {
@@ -165,14 +184,11 @@ pub(crate) fn name_problem(name: &str, rules: NameRules) -> Option<&'static str>
         Some("A name cannot contain a slash or a NUL")
     } else if name == "." || name == ".." {
         Some("A name cannot be . or ..")
+    } else if allow {
+        None
     } else if rules.hashed && name.chars().any(|c| GREEK_EXTENDED.contains(&(c as u32))) {
         Some("Names with polytonic Greek letters cannot be written to this volume yet")
-    } else if rules.case_fold
-        && name.chars().any(|c| {
-            let u = c as u32;
-            NEWER_CASE.iter().any(|r| r.contains(&u)) || NEWER_CASE_PLANE1.contains(&u)
-        })
-    {
+    } else if rules.case_fold && name.chars().any(folds_only_in_newer_unicode) {
         Some(
             "This name has letters whose case macOS folds differently: it cannot be written to this volume",
         )
@@ -185,7 +201,7 @@ pub(crate) fn name_problem(name: &str, rules: NameRules) -> Option<&'static str>
 /// out which one Apple's table follows.
 #[cfg(test)]
 pub(crate) mod test_variant {
-    use super::{UnicodeNormalization, default_case_fold_str};
+    use super::{UnicodeNormalization, fold_full as default_case_fold_str};
     use std::sync::atomic::{AtomicU8, Ordering};
 
     static VARIANT: AtomicU8 = AtomicU8::new(0);
@@ -272,6 +288,51 @@ mod tests {
         };
         assert!(name_problem("\u{1c90}", s).is_none());
         assert!(name_problem("\u{1f80}", s).is_some());
+    }
+
+    #[test]
+    fn the_fold_table_is_sorted_idempotent_and_what_unicode_10_says() {
+        assert!(FOLD.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(FOLD.len(), 1401);
+        for (c, to) in &FOLD {
+            let c = char::from_u32(*c).unwrap();
+            assert_eq!(
+                fold_full(to),
+                *to,
+                "{c:?} folds to something that folds again"
+            );
+            assert_ne!(c.to_string(), *to);
+        }
+        assert_eq!(fold_full("Stra\u{df}e"), "strasse");
+        assert_eq!(fold_full("\u{1e9e}"), "ss");
+        assert_eq!(fold_full("\u{130}"), "i\u{307}");
+        assert_eq!(fold_full("\u{3a3}\u{3c2}"), "\u{3c3}\u{3c3}");
+        assert_eq!(fold_full("\u{13a0}\u{ab70}"), "\u{13a0}\u{13a0}");
+        assert_eq!(fold_full("\u{104b0}\u{1e900}"), "\u{104d8}\u{1e922}");
+        // Folded in Unicode 11 and later: not in the table, and refused.
+        for later in [
+            "\u{a7b8}",
+            "\u{1c90}",
+            "\u{16e40}",
+            "\u{10570}",
+            "\u{10d50}",
+        ] {
+            assert_eq!(fold_full(later), later);
+            assert!(folds_only_in_newer_unicode(later.chars().next().unwrap()));
+        }
+        // Letters of Unicode 9 and 10 are not on the refused list.
+        for earlier in [
+            "\u{1c88}",
+            "\u{a7ae}",
+            "\u{a7b3}",
+            "\u{104b0}",
+            "\u{1e900}",
+            "A",
+        ] {
+            assert!(!folds_only_in_newer_unicode(
+                earlier.chars().next().unwrap()
+            ));
+        }
     }
 
     #[test]

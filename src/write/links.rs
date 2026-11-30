@@ -240,7 +240,6 @@ impl Op<'_> {
         } else {
             None
         };
-        let mut pino = self.need_inode(parent.0)?;
         // Changes.
         self.fs_remove(&dkey)?;
         self.fs_remove(&sibling_key(id, T_SIBLING_LINK, sid))?;
@@ -258,7 +257,7 @@ impl Op<'_> {
         ino.set_u64(I_CHANGE, self.now);
         self.put_inode(id, &ino, PutMode::Replace)?;
         // The folder may be the inode's own: read its record again.
-        pino = self.need_inode(parent.0)?;
+        let mut pino = self.need_inode(parent.0)?;
         self.touch_parent(parent.0, &mut pino, -1)
     }
 
