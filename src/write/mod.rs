@@ -6,6 +6,7 @@
 
 pub(crate) mod btree;
 pub(crate) mod checkpoint;
+pub(crate) mod files;
 pub(crate) mod freequeue;
 pub(crate) mod fs;
 pub(crate) mod hash;

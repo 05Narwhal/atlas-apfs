@@ -53,6 +53,7 @@ pub(crate) const SB_BLOCKS_ALLOCED: usize = 224;
 pub(crate) const SB_BLOCKS_FREED: usize = 232;
 pub(crate) const SB_LAST_MOD: usize = 256;
 pub(crate) const SB_INCOMPAT: usize = 56;
+pub(crate) const SB_QUOTA: usize = 80;
 
 const INCOMPAT_CASE_INSENSITIVE: u64 = 0x1;
 const INCOMPAT_NORMALIZATION_INSENSITIVE: u64 = 0x8;
@@ -180,7 +181,7 @@ pub(crate) struct Op<'a> {
 }
 
 impl Op<'_> {
-    fn fs_ctx_get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn fs_get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let v = &mut *self.vol;
         let mut ctx = Ctx {
             io: &mut self.io,
@@ -239,7 +240,7 @@ impl Op<'_> {
     // ---- records -------------------------------------------------------
 
     pub(crate) fn inode(&mut self, id: u64) -> Result<Option<Ino>> {
-        match self.fs_ctx_get(&key(id, T_INODE))? {
+        match self.fs_get(&key(id, T_INODE))? {
             Some(v) => Ok(Some(Ino::parse(&v)?)),
             None => Ok(None),
         }
@@ -315,14 +316,14 @@ impl Op<'_> {
     /// The next file-system object id.
     pub(crate) fn new_id(&mut self) -> Result<u64> {
         let id = self.sb_get(SB_NEXT_OBJ_ID);
-        if id < FIRST_USER_ID || id >= (1 << 59) {
+        if !(FIRST_USER_ID..(1 << 59)).contains(&id) {
             return Err(bad("object ids are used up"));
         }
         self.sb_add(SB_NEXT_OBJ_ID, 1);
         Ok(id)
     }
 
-    fn times(&self, t: &NewTimes) -> [u64; 4] {
+    pub(crate) fn times_for(&self, t: &NewTimes) -> [u64; 4] {
         let ns = |t: Option<atlas_fs_core::fs::Timestamp>| {
             t.map_or(self.now, |t| u64::try_from(t.unix_nanos()).unwrap_or(0))
         };
@@ -355,7 +356,7 @@ impl Op<'_> {
             mode: S_IFDIR | (mode & 0o7777),
             owner: uid,
             group: gid,
-            times: self.times(times),
+            times: self.times_for(times),
             internal_flags: 0,
             nlink: 0,
             dstream: None,

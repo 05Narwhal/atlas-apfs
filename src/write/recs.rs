@@ -344,7 +344,7 @@ pub(crate) fn fs_cmp(a: &[u8], b: &[u8], hashed: bool) -> Ordering {
     match ha.1 as u8 {
         T_DIR_REC => hash::cmp_drec(a, b, hashed),
         T_FILE_EXTENT | T_SIBLING_LINK => le_u64(a, 8).cmp(&le_u64(b, 8)),
-        T_XATTR => xattr_name(a).cmp(&xattr_name(b)),
+        T_XATTR => xattr_name(a).cmp(xattr_name(b)),
         _ => a.get(8..).cmp(&b.get(8..)),
     }
 }

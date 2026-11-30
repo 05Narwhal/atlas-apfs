@@ -494,7 +494,7 @@ fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
             true,
         );
         for (k, v) in &w.records {
-            if le_u64(k, 0).unwrap_or(0) >> 60 == 1 {
+            if le_u64(k, 0).unwrap_or(0) >> 60 == 2 {
                 let start = le_u64(k, 0).unwrap_or(0) & TYPE_MASK_60;
                 c.reach(
                     "data extent",

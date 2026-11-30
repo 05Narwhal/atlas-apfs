@@ -176,6 +176,43 @@ impl BlockIo for Io<'_> {
     }
 }
 
+impl Io<'_> {
+    /// Takes `count` blocks for file data: one run if there is one, else at
+    /// most `max_extents` runs. `NoSpace` comes before any change.
+    pub(crate) fn take_blocks(
+        &mut self,
+        count: u64,
+        max_extents: usize,
+    ) -> Result<Vec<super::spaceman::Extent>> {
+        let e = self
+            .sm
+            .alloc(self.blocks, count, max_extents)
+            .map_err(|e| space_err(e, false))?;
+        *self.touched = true;
+        if let Some(d) = self.delta.as_deref_mut() {
+            d.taken += count;
+        }
+        Ok(e)
+    }
+
+    /// Gives `count` blocks at `paddr` back (queued, or at once when this
+    /// transaction took them).
+    pub(crate) fn give_blocks(&mut self, paddr: u64, count: u64) -> Result<()> {
+        *self.touched = true;
+        if let Some(d) = self.delta.as_deref_mut() {
+            d.given += count;
+        }
+        self.sm
+            .free(self.blocks, paddr, count)
+            .map_err(|e| space_err(e, false))
+    }
+
+    /// Free blocks on the main device.
+    pub(crate) fn free_blocks(&self) -> u64 {
+        self.sm.free_count()
+    }
+}
+
 /// Object ids stop here, so a transaction never runs a counter off its end.
 const ID_LIMIT: u64 = u64::MAX - (1 << 32);
 
