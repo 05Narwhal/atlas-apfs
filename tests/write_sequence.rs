@@ -46,3 +46,62 @@ fn short_and_empty_inputs_are_fine() {
     }
     atlas_apfs::fuzzing::write_sequence(&[0xFF, 0xFF, 1, 2, 3]);
 }
+
+fn pack(steps: &[[u8; 3]], patches: &[u8]) -> Vec<u8> {
+    let mut out = ((steps.len() * 3) as u16).to_le_bytes().to_vec();
+    steps.iter().for_each(|s| out.extend_from_slice(s));
+    out.extend_from_slice(patches);
+    out
+}
+
+/// Writes the seeds of the `apfs_write` target into `ATLAS_APFS_FUZZ_SEEDS` (the folder is
+/// not kept in git): scripts that reach every operation, and random ones with patched bytes.
+#[test]
+#[ignore = "writes the fuzz seeds; needs ATLAS_APFS_FUZZ_SEEDS"]
+fn write_apfs_write_seeds() {
+    let dir = std::path::PathBuf::from(std::env::var("ATLAS_APFS_FUZZ_SEEDS").expect("folder"));
+    std::fs::create_dir_all(&dir).expect("folder");
+    let hand: Vec<[u8; 3]> = vec![
+        [1, 0, 1],
+        [0, 1, 2],
+        [0, 1, 3],
+        [6, 2, 1],
+        [7, 2, 4],
+        [3, 2, 5],
+        [8, 0, 0],
+        [4, 1, 9],
+        [2, 3, 0],
+        [1, 1, 7],
+        [0, 3, 8],
+        [6, 4, 2],
+        [8, 0, 2],
+        [5, 2, 1],
+        [0, 5, 200],
+        [6, 6, 3],
+        [2, 1, 0],
+        [8, 0, 4],
+    ];
+    std::fs::write(dir.join("hand-1"), pack(&hand, &[])).expect("seed");
+    let many: Vec<[u8; 3]> = (1..30u8)
+        .map(|i| [1, 0, i])
+        .chain((1..30u8).map(|i| [0, i, i.wrapping_mul(7)]))
+        .collect();
+    std::fs::write(dir.join("hand-2"), pack(&many, &[])).expect("seed");
+    let clones = [
+        [0, 0, 250],
+        [6, 1, 1],
+        [6, 1, 2],
+        [2, 1, 0],
+        [4, 1, 255],
+        [8, 0, 0],
+        [2, 1, 0],
+    ];
+    std::fs::write(dir.join("hand-3"), pack(&clones, &[])).expect("seed");
+    for seed in 0..6u64 {
+        std::fs::write(
+            dir.join(format!("random-{seed}")),
+            input(1000 + seed, 40, (seed % 2 * 6) as usize),
+        )
+        .expect("seed");
+    }
+}
