@@ -217,7 +217,11 @@ impl FileSystemWrite for VolumeWrite {
         } else {
             Allowed::Yes
         };
-        s.clone = no("Clones are not written yet");
+        s.clone = if kind == NodeKind::File {
+            Allowed::Yes
+        } else {
+            no("Only a file can be cloned")
+        };
         s.security = no("APFS keeps an owner and a mode, not permissions lists");
         s
     }
@@ -326,6 +330,10 @@ impl FileSystemWrite for VolumeWrite {
 
     fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
         self.run(|op| op.remove_name(parent, name))
+    }
+
+    fn clone_file(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<NodeId> {
+        self.run(|op| op.clone_file(node, new_parent, name))
     }
 
     fn create_link(

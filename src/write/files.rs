@@ -37,6 +37,8 @@ const METADATA_HEADROOM: u64 = 64;
 /// Bytes read and written at a time.
 const CHUNK_BYTES: usize = 2 << 20;
 
+/// A block is shared at most this many times (far below `i32::MAX`).
+const MAX_REFCNT: i32 = 1 << 24;
 /// Extent reference kinds (`APFS_KIND_*`).
 const KIND_NEW: u64 = 1;
 /// The extent type of a physical extent record's key.
@@ -200,6 +202,76 @@ impl Op<'_> {
             } else {
                 self.io.give_blocks(at, cut_end - at)?;
             }
+            if cut_end < rec.end() {
+                pieces.push(piece(cut_end, rec.end(), rec.refcnt));
+            }
+            for p in pieces {
+                self.extref_put(&p.key(), &p.value(), PutMode::Insert)?;
+            }
+            at = cut_end;
+        }
+        Ok(())
+    }
+
+    /// True when the live extent reference tree has a record for every block
+    /// of `[paddr, paddr + blocks)`. A range born before the newest snapshot
+    /// has none (design §7.3): its references live in the snapshot's tree.
+    pub(crate) fn extref_covers(&mut self, paddr: u64, blocks: u64) -> Result<bool> {
+        let end = paddr
+            .checked_add(blocks)
+            .ok_or_else(|| bad("extent range"))?;
+        let mut at = paddr;
+        while at < end {
+            match self.extref_last_le(at)?.filter(|r| r.end() > at) {
+                Some(r) => {
+                    if r.refcnt <= 0 || r.len == 0 {
+                        return Err(bad("extent reference count"));
+                    }
+                    if r.refcnt >= MAX_REFCNT {
+                        return Err(Error::unsupported("sharing a block this many times"));
+                    }
+                    at = r.end();
+                }
+                None => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// One more reference to `[paddr, paddr + blocks)` (a clone shares the
+    /// blocks): the covering records are raised, split where a record is only
+    /// partly covered. Every block must have a live record
+    /// ([`Self::extref_covers`]); a range without one is not made up here,
+    /// because the first release would then free blocks a snapshot reaches.
+    pub(crate) fn extref_retain(&mut self, paddr: u64, blocks: u64) -> Result<()> {
+        let end = paddr
+            .checked_add(blocks)
+            .ok_or_else(|| bad("extent range"))?;
+        let mut at = paddr;
+        while at < end {
+            let rec = self
+                .extref_last_le(at)?
+                .filter(|r| r.end() > at)
+                .ok_or_else(|| bad("a shared extent without a reference record"))?;
+            if rec.refcnt <= 0 || rec.len == 0 {
+                return Err(bad("extent reference count"));
+            }
+            if rec.refcnt >= MAX_REFCNT {
+                return Err(Error::unsupported("sharing a block this many times"));
+            }
+            let cut_end = rec.end().min(end);
+            self.extref_remove(rec.start)?;
+            let piece = |start: u64, end: u64, refcnt: i32| ExtRef {
+                start,
+                len: end - start,
+                refcnt,
+                ..rec
+            };
+            let mut pieces = Vec::with_capacity(3);
+            if rec.start < at {
+                pieces.push(piece(rec.start, at, rec.refcnt));
+            }
+            pieces.push(piece(at, cut_end, rec.refcnt + 1));
             if cut_end < rec.end() {
                 pieces.push(piece(cut_end, rec.end(), rec.refcnt));
             }

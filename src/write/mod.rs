@@ -6,6 +6,7 @@
 
 pub(crate) mod btree;
 pub(crate) mod checkpoint;
+pub(crate) mod clone;
 pub(crate) mod files;
 pub(crate) mod fold_table;
 pub(crate) mod freequeue;

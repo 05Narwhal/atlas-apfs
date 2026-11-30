@@ -45,7 +45,7 @@ fn dump_the_fixture() {
 use atlas_fs_core::fs::{FileSystem, VolumeState};
 
 /// The reader's view of the volume after the writes: its file system.
-fn reader_fs(t: &Arc<Sparse>) -> Arc<dyn FileSystem> {
+pub(crate) fn reader_fs(t: &Arc<Sparse>) -> Arc<dyn FileSystem> {
     for v in crate::mount(t.clone()).unwrap() {
         if let VolumeState::Ready(fs) = v.state {
             return fs;
@@ -54,7 +54,7 @@ fn reader_fs(t: &Arc<Sparse>) -> Arc<dyn FileSystem> {
     panic!("no volume");
 }
 
-fn checked(t: &Arc<Sparse>) {
+pub(crate) fn checked(t: &Arc<Sparse>) {
     let r = crate::check::check(t.clone()).unwrap();
     assert!(r.is_clean(), "{:?}", r.errors);
 }
@@ -156,7 +156,7 @@ fn real_oracle_notices_wrong_counters_and_hashes() {
 use atlas_fs_core::fs::Stream;
 
 /// A file's bytes as the reader sees them.
-fn read_all(fs: &Arc<dyn FileSystem>, node: NodeId) -> Vec<u8> {
+pub(crate) fn read_all(fs: &Arc<dyn FileSystem>, node: NodeId) -> Vec<u8> {
     let src = fs.open(node, Stream::Data).unwrap();
     let mut buf = vec![0u8; src.len() as usize];
     src.read_at(0, &mut buf).unwrap();
@@ -164,7 +164,7 @@ fn read_all(fs: &Arc<dyn FileSystem>, node: NodeId) -> Vec<u8> {
 }
 
 /// Deterministic bytes that differ per block.
-fn pattern(n: usize, seed: u8) -> Vec<u8> {
+pub(crate) fn pattern(n: usize, seed: u8) -> Vec<u8> {
     (0..n)
         .map(|i| {
             (i as u8)
@@ -175,7 +175,12 @@ fn pattern(n: usize, seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn put(w: &mut ContainerWriter, parent: NodeId, name: &str, data: &[u8]) -> Result<NodeId> {
+pub(crate) fn put(
+    w: &mut ContainerWriter,
+    parent: NodeId,
+    name: &str,
+    data: &[u8],
+) -> Result<NodeId> {
     w.operate(1026, NOW, |op| {
         op.create_file(
             parent,
@@ -189,7 +194,7 @@ fn put(w: &mut ContainerWriter, parent: NodeId, name: &str, data: &[u8]) -> Resu
     })
 }
 
-fn mkdir(w: &mut ContainerWriter, parent: NodeId, name: &str) -> Result<NodeId> {
+pub(crate) fn mkdir(w: &mut ContainerWriter, parent: NodeId, name: &str) -> Result<NodeId> {
     w.operate(1026, NOW, |op| {
         op.create_dir(parent, name, None, &NewTimes::default())
     })
@@ -892,6 +897,98 @@ mod crash_cuts {
         ids
     }
 
+    /// Everything A6 adds: a file with attributes, a hole and a stream
+    /// attribute, and a clone of it.
+    fn attributed_state(w: &mut ContainerWriter) -> Vec<NodeId> {
+        let ids = base_state(w);
+        let a = ids[1];
+        w.operate(1026, NOW, |op| {
+            op.write_xattr(a, "user.small", &mut &b"small"[..], 5, &mut |_| {
+                ControlFlow::Continue(())
+            })?;
+            let big = pattern(30_000, 5);
+            op.write_xattr(a, "user.big", &mut &big[..], big.len() as u64, &mut |_| {
+                ControlFlow::Continue(())
+            })
+        })
+        .unwrap();
+        w.commit(false).unwrap();
+        ids
+    }
+
+    fn cloned_state(w: &mut ContainerWriter) -> Vec<NodeId> {
+        let ids = attributed_state(w);
+        let c = w
+            .operate(1026, NOW, |op| op.clone_file(ids[1], NodeId(ROOT_ID), "c"))
+            .unwrap();
+        w.commit(false).unwrap();
+        let mut ids = ids;
+        ids.push(c);
+        ids
+    }
+
+    fn clone_cases(apfsck: bool) {
+        let tag = |t: &'static str| apfsck.then_some(t);
+        cuts_with(
+            attributed_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| op.clone_file(ids[1], NodeId(ROOT_ID), "c"))
+                    .unwrap();
+            },
+            tag("clone"),
+        );
+        cuts_with(
+            cloned_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| op.remove(ids[1])).unwrap();
+            },
+            tag("clone-remove-source"),
+        );
+        cuts_with(
+            cloned_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| op.remove(ids[3])).unwrap();
+            },
+            tag("clone-remove-clone"),
+        );
+        cuts_with(
+            cloned_state,
+            |w, ids| {
+                let d = pattern(33_000, 4);
+                w.operate(1026, NOW, |op| {
+                    op.overwrite(
+                        ids[3],
+                        &mut &d[..],
+                        d.len() as u64,
+                        &NewTimes::default(),
+                        &mut |_| ControlFlow::Continue(()),
+                    )
+                })
+                .unwrap();
+            },
+            tag("clone-overwrite"),
+        );
+        cuts_with(
+            cloned_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| op.remove_xattr(ids[1], "user.big"))
+                    .unwrap();
+            },
+            tag("clone-remove-stream-xattr"),
+        );
+    }
+
+    #[test]
+    fn cloning_and_changing_clones() {
+        clone_cases(false);
+    }
+
+    #[test]
+    #[ignore = "needs apfsck in WSL"]
+    fn real_clones_pass_apfsck_at_every_cut() {
+        clone_cases(true);
+    }
+
     #[test]
     fn linking_a_second_name() {
         cuts(base_state, |w, ids| {
@@ -1574,9 +1671,15 @@ fn a_folder_that_keeps_directory_statistics_is_not_changed_in_or_below() {
     let n = NewTimes::default();
     // In the folder and below it: refused, and nothing changes.
     for parent in [d, sub] {
-        no(w.operate(1026, NOW, |op| op.create_dir(parent, "x", None, &n)).map(|_| ()));
+        no(
+            w.operate(1026, NOW, |op| op.create_dir(parent, "x", None, &n))
+                .map(|_| ()),
+        );
         no(put(&mut w, parent, "x", b"1").map(|_| ()));
-        no(w.operate(1026, NOW, |op| op.create_symlink(parent, "x", "t", &n)).map(|_| ()));
+        no(
+            w.operate(1026, NOW, |op| op.create_symlink(parent, "x", "t", &n))
+                .map(|_| ()),
+        );
         no(w.operate(1026, NOW, |op| op.link(outside, parent, "x")));
         no(w.operate(1026, NOW, |op| op.rename(outside, parent, "x")));
     }
@@ -1584,7 +1687,9 @@ fn a_folder_that_keeps_directory_statistics_is_not_changed_in_or_below() {
     no(w.operate(1026, NOW, |op| op.remove_name(sub, "f")));
     no(w.operate(1026, NOW, |op| op.rename(f, root, "out")));
     no(w.operate(1026, NOW, |op| {
-        op.overwrite(f, &mut &b"new"[..], 3, &n, &mut |_| ControlFlow::Continue(()))
+        op.overwrite(f, &mut &b"new"[..], 3, &n, &mut |_| {
+            ControlFlow::Continue(())
+        })
     }));
     assert_eq!(w.commit(false).unwrap(), None);
     // Elsewhere it works as before, and the flag itself is untouched.
@@ -1592,7 +1697,10 @@ fn a_folder_that_keeps_directory_statistics_is_not_changed_in_or_below() {
     w.operate(1026, NOW, |op| op.remove(outside)).unwrap();
     w.commit(false).unwrap();
     w.operate(1026, NOW, |op| {
-        assert_ne!(op.need_inode(d.0)?.u64_at(I_FLAGS) & INODE_MAINTAIN_DIR_STATS, 0);
+        assert_ne!(
+            op.need_inode(d.0)?.u64_at(I_FLAGS) & INODE_MAINTAIN_DIR_STATS,
+            0
+        );
         Ok(())
     })
     .unwrap();

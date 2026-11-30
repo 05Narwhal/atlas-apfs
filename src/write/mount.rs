@@ -259,7 +259,11 @@ mod tests {
         // Things the trait offers that this unit does not build say so.
         let s = wr.write_support(f);
         assert!(matches!(s.links, atlas_fs_core::fs::Allowed::Yes));
-        assert!(!matches!(s.clone, atlas_fs_core::fs::Allowed::Yes));
+        assert!(matches!(s.clone, atlas_fs_core::fs::Allowed::Yes));
+        assert!(!matches!(
+            wr.write_support(root).clone,
+            atlas_fs_core::fs::Allowed::Yes
+        ));
         wr.close().unwrap();
         wr.create_dir(root, "kept", &none).unwrap();
         // Ending the mount commits that too; the volume then refuses writes.

@@ -470,4 +470,4 @@ fn unused(_: Ordering, _: Extent, _: u16) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
