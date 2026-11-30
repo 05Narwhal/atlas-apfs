@@ -245,7 +245,7 @@ pub mod fuzzing {
         };
         let target = Sparse::fixture();
         let populated = target.populated();
-        for p in patches.chunks_exact(4).take(64) {
+        for p in patches.as_chunks::<4>().0.iter().take(64) {
             let pos = usize::from(p[0]) | usize::from(p[1]) << 8 | usize::from(p[2]) << 16;
             if let Some(&(paddr, _)) = populated.get(pos / 4096 % populated.len().max(1)) {
                 let mut block = target.block(paddr);
@@ -266,7 +266,7 @@ pub mod fuzzing {
         };
         let times = NewTimes::default();
         let mut ids: Vec<NodeId> = vec![vol.root()];
-        for step in script.chunks_exact(3).take(MAX_STEPS) {
+        for step in script.as_chunks::<3>().0.iter().take(MAX_STEPS) {
             let (op, a, b) = (step[0] % 9, usize::from(step[1]), step[2]);
             let pick = |i: usize| ids.get(i % ids.len()).copied().unwrap_or(NodeId(2));
             let bytes = vec![b; usize::from(b) * 37 % 9000];
