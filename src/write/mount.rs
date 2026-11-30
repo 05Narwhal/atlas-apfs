@@ -310,6 +310,40 @@ mod tests {
         );
     }
 
+    /// Two objects on one container writer (the app's write view and a sibling's read view)
+    /// stay consistent: what one writes the other reads, and a batch commits at its end.
+    #[test]
+    fn one_writer_serves_a_write_view_and_a_read_view_and_a_batch_commits() {
+        use atlas_fs_core::fs::{FileSystem, NewTimes};
+        let t = Sparse::fixture();
+        let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+        let writing = w.volume(0).unwrap();
+        let reading = w.read_volume(0).unwrap();
+        let xid_before = w.xid();
+        let root = writing.root();
+        writing
+            .writer()
+            .unwrap()
+            .batch(&mut |wr| {
+                wr.create_dir(root, "in a batch", &NewTimes::default())?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(w.xid() > xid_before, "the batch ended with a commit");
+        assert!(reading.lookup(root, "in a batch").unwrap().is_some());
+        assert!(reading.writer().is_none());
+        assert!(w.check().unwrap().is_clean());
+        // After the container is finished, neither view writes.
+        w.finish().unwrap();
+        assert!(
+            writing
+                .writer()
+                .unwrap()
+                .create_dir(root, "late", &NewTimes::default())
+                .is_err()
+        );
+    }
+
     fn bytes(fs: &dyn atlas_fs_core::fs::FileSystem, node: atlas_fs_core::fs::NodeId) -> Vec<u8> {
         let src = fs.open(node, atlas_fs_core::fs::Stream::Data).unwrap();
         let mut buf = vec![0u8; src.len() as usize];

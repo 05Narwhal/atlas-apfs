@@ -197,6 +197,18 @@ fn owner_tuple(owner: Owner) -> (u32, u32, u16) {
 }
 
 impl FileSystemWrite for VolumeWrite {
+    /// Runs `f`, then commits: everything `f` saw succeed is on the disk when this
+    /// returns (design section 2: the transfer queue's idle is a batch's end).
+    fn batch(&self, f: &mut dyn FnMut(&dyn FileSystemWrite) -> Result<()>) -> Result<()> {
+        let done = f(self);
+        let committed = if self.shared.closed.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            self.shared.lock().commit(false).map(|_| ())
+        };
+        done.and(committed)
+    }
+
     fn write_support(&self, node: NodeId) -> WriteSupport {
         if let Err(e) = self.live() {
             return WriteSupport::none(e.to_string());
