@@ -8,9 +8,9 @@
 //! target, the space manager, the container object map, the checkpoint
 //! rings. An operation runs inside the open transaction; [`commit`] writes it
 //! in the order of design §4.2 (data, then the new objects, then the
-//! ephemeral objects with their map, then the superblock, then block 0, a
-//! flush between each step) so a crash leaves the previous checkpoint the
-//! newest valid one.
+//! ephemeral objects with their map, then the superblock, a flush between
+//! each step; block 0 is not rewritten) so a crash leaves the previous
+//! checkpoint the newest valid one.
 //!
 //! A transaction that fails half way is dropped by reopening the container
 //! from the disk; a commit that fails after it began writing poisons the
@@ -572,9 +572,9 @@ impl ContainerWriter {
         // Step 4: the superblock. The transaction is durable once it lands.
         self.write_all(std::slice::from_ref(sb_write))?;
         self.target.flush()?;
-        // Step 5: block 0.
-        self.target.write_at(0, &built.sb)?;
-        self.target.flush()?;
+        // Block 0 is never rewritten (Julian, A3: a torn write of it would make the
+        // container unmountable; it only gives the geometry, which never changes, and
+        // a reader takes the newest valid superblock from the ring).
         let previous = std::mem::replace(&mut self.newest, built.checkpoint);
         self.fallback = Some(previous);
         self.omap.end_transaction();
