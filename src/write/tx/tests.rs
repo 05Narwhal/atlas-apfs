@@ -374,12 +374,16 @@ mod real_big {
     #[test]
     #[ignore = "needs ~/a1/a3-{1G,big,cs}.img in WSL (A3 measurements)"]
     fn apfsck_accepts_big_containers() {
-        for name in ["a3-cs", "a3-1G", "a3-big", "a3-huge"] {
+        for name in ["a3-cs", "a3-1G", "a3-big", "a3-huge", "a3-h8"] {
             let path = format!("//wsl.localhost/kali-linux/home/julian/a1/{name}.img");
             let target: Arc<dyn BlockTarget> =
                 Arc::new(FileTarget::open(std::path::Path::new(&path)).unwrap());
             let mut w =
                 ContainerWriter::open(target.clone()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let cabs_before = w.sm.cab_addrs();
+            if name == "a3-h8" {
+                assert!(!cabs_before.is_empty(), "the 8 TiB image has no CABs");
+            }
             let oid = w.fs_oids()[0];
             for i in 0..8u64 {
                 touch(&mut w, oid, 500 + i);
@@ -390,6 +394,10 @@ mod real_big {
             }
             let r = crate::check::check(target.clone()).unwrap();
             assert!(r.is_clean(), "{name}: {:?}", r.errors);
+            if name == "a3-h8" {
+                // The CABs themselves were rewritten (new homes), not just kept.
+                assert_ne!(w.sm.cab_addrs(), cabs_before, "no CAB was rewritten");
+            }
             drop(w);
             drop(target);
             let out = std::process::Command::new("wsl")
@@ -490,6 +498,74 @@ fn apfsck_on_a_wrapped_checkpoint() {
         out.trim().is_empty(),
         "apfsck after a commit over it: {out}"
     );
+}
+
+/// A fixture whose checkpoint's data run ends two blocks short of the ring's
+/// end (indexes 154 to 157 of 160), so the next run of four does not fit
+/// before the end and starts over at index 0 with a gap behind the newest.
+fn tail_gap_fixture() -> Arc<Sparse> {
+    let t = Sparse::fixture();
+    let mut sb = t.block(2);
+    let mut m = t.block(1);
+    let moves = [(9u64, 163u64), (10, 164), (11, 165), (12, 166)];
+    let objs: Vec<_> = moves.iter().map(|&(from, _)| t.block(from)).collect();
+    for &(from, _) in &moves {
+        t.set_block(from, &vec![0u8; BS]);
+    }
+    for ((_, to), data) in moves.iter().zip(&objs) {
+        t.set_block(*to, data);
+    }
+    for (i, &(_, to)) in moves.iter().enumerate() {
+        let at = 40 + i * 40 + 32;
+        m[at..at + 8].copy_from_slice(&to.to_le_bytes());
+    }
+    object::seal(&mut m);
+    t.set_block(1, &m);
+    sb[144..148].copy_from_slice(&154u32.to_le_bytes());
+    sb[132..136].copy_from_slice(&158u32.to_le_bytes());
+    object::seal(&mut sb);
+    t.set_block(2, &sb);
+    t.set_block(0, &sb);
+    t
+}
+
+#[test]
+fn a_run_that_does_not_fit_before_the_rings_end_starts_over_at_zero() {
+    let t = tail_gap_fixture();
+    let mut w = open(&t).unwrap();
+    let (cp, _) = w.checkpoints();
+    assert_eq!((cp.data.index, cp.data.len), (154, 4));
+    touch(&mut w, 1026, 5);
+    assert_eq!(w.commit(false).unwrap(), Some(2));
+    let (cp, _) = w.checkpoints();
+    assert_eq!((cp.data.index, cp.data.len), (0, 4), "jumped over the gap");
+    assert!(crate::check::check(t.clone()).unwrap().is_clean());
+    for _ in 0..6 {
+        w.commit(true).unwrap();
+        assert!(crate::check::check(t.clone()).unwrap().is_clean());
+    }
+    assert_eq!(reader(&t).unwrap(), 8);
+}
+
+#[test]
+#[ignore = "needs WSL's apfsck (A4)"]
+fn apfsck_on_a_checkpoint_that_jumps_over_a_gap_at_the_rings_end() {
+    use crate::write::testkit::apfsck;
+    let t = tail_gap_fixture();
+    let dir = std::path::PathBuf::from("X:/disk-atlas-testing/y3-a");
+    let p = dir.join("a4-gap-0.img");
+    t.dump(&p).unwrap();
+    let out = apfsck(&p);
+    assert!(out.trim().is_empty(), "apfsck on the gap base: {out}");
+    let mut w = open(&t).unwrap();
+    for i in 0..4u64 {
+        touch(&mut w, 1026, 5 + i);
+        w.commit(false).unwrap();
+        let p = dir.join(format!("a4-gap-{}.img", i + 1));
+        t.dump(&p).unwrap();
+        let out = apfsck(&p);
+        assert!(out.trim().is_empty(), "apfsck after commit {i}: {out}");
+    }
 }
 
 #[test]

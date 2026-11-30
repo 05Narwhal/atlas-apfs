@@ -512,9 +512,13 @@ fn real_fold_variants() {
             hash::test_variant::set(Some(v as u8));
             let t = Sparse::fixture();
             let mut w = ContainerWriter::open(t.clone()).unwrap();
-            mkdir(&mut w, NodeId(ROOT_ID), name).unwrap();
-            w.commit(false).unwrap();
+            let made = mkdir(&mut w, NodeId(ROOT_ID), name);
             hash::test_variant::set(None);
+            if made.is_err() {
+                // A name the writer refuses on purpose (hash.rs): nothing to measure.
+                break;
+            }
+            w.commit(false).unwrap();
             let out = t.apfsck_in_wsl(&format!("a4-fold-{i}-{vn}.img"));
             if out.is_empty() {
                 ok.push(*vn);
@@ -716,4 +720,405 @@ fn a_tree_with_a_flag_this_writer_does_not_know_is_refused() {
         matches!(&e, Err(Error::ReadOnly { reason }) if reason.contains("newer macOS")),
         "{e:?}"
     );
+}
+
+mod crash_cuts {
+    use super::*;
+    use crate::write::testkit::Event;
+
+    type Prepare = fn(&mut ContainerWriter) -> Vec<NodeId>;
+    type Change = fn(&mut ContainerWriter, &[NodeId]);
+
+    fn base_state(w: &mut ContainerWriter) -> Vec<NodeId> {
+        let root = NodeId(ROOT_ID);
+        let d = mkdir(w, root, "d").unwrap();
+        let a = put(w, root, "a", &pattern(20_000, 1)).unwrap();
+        let b = put(w, d, "b", &pattern(5_000, 2)).unwrap();
+        w.commit(false).unwrap();
+        vec![d, a, b]
+    }
+
+    /// The state a reader sees, as one comparable string.
+    fn listing(t: &Arc<Sparse>) -> String {
+        let fs = reader_fs(t);
+        let mut out = String::new();
+        let mut dirs = vec![(NodeId(ROOT_ID), String::new())];
+        while let Some((d, path)) = dirs.pop() {
+            let mut s = fs.read_dir(d).unwrap();
+            let mut batch = atlas_fs_core::fs::DirBatch::default();
+            let mut names = Vec::new();
+            loop {
+                batch.clear();
+                let p = s.next_batch(&mut batch, 1000).unwrap();
+                for e in batch.iter() {
+                    names.push((e.name.to_string(), e.node, e.kind));
+                }
+                if matches!(p, atlas_fs_core::fs::DirProgress::Done) {
+                    break;
+                }
+            }
+            names.sort_by(|x, y| x.0.cmp(&y.0));
+            for (n, node, kind) in names {
+                let full = format!("{path}/{n}");
+                if kind == atlas_fs_core::fs::NodeKind::Directory {
+                    dirs.push((node, full.clone()));
+                    out.push_str(&format!("{full}/\n"));
+                } else {
+                    let data = read_all(&fs, node);
+                    let sum: u64 = data.iter().map(|&b| u64::from(b)).sum();
+                    out.push_str(&format!("{full} {} {sum}\n", data.len()));
+                }
+            }
+        }
+        out
+    }
+
+    fn cuts(prepare: Prepare, change: Change) {
+        cuts_with(prepare, change, None);
+    }
+
+    fn cuts_with(prepare: Prepare, change: Change, apfsck: Option<&str>) {
+        let t = Sparse::fixture();
+        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let ids = prepare(&mut w);
+        w.commit(true).unwrap();
+        let before = t.snapshot();
+        let old = listing(&t);
+        t.clear_log();
+        change(&mut w, &ids);
+        w.commit(false).unwrap();
+        let new = listing(&t);
+        assert_ne!(old, new, "the change did nothing");
+        let log = t.log();
+        let mut saw_new = false;
+        for cut in 0..=log.len() {
+            let c = Sparse::replay(&before, &log[..cut]);
+            let state = listing(&c);
+            assert!(
+                state == old || state == new,
+                "cut {cut}: neither state:\n{state}"
+            );
+            saw_new |= state == new;
+            let r = crate::check::check(c.clone()).unwrap();
+            assert!(r.is_clean(), "cut {cut}: {:?}", r.errors);
+            if let Some(tag) = apfsck {
+                let out = c.apfsck_in_wsl(&format!("a4-cut-{tag}-{cut}.img"));
+                assert_eq!(out, "", "apfsck at cut {cut} of {tag}");
+            }
+            // The cut disk takes the same change again.
+            let mut w2 = ContainerWriter::open(c.clone()).unwrap();
+            if state == old {
+                change(&mut w2, &ids);
+                w2.commit(false).unwrap();
+                assert_eq!(listing(&c), new, "cut {cut}: redo");
+            }
+        }
+        assert!(saw_new && log.iter().any(|e| matches!(e, Event::Flush)));
+    }
+
+    #[test]
+    fn creating_a_file() {
+        cuts(base_state, |w, ids| {
+            put(w, ids[0], "new", &pattern(70_000, 9)).unwrap();
+        });
+    }
+
+    #[test]
+    fn creating_a_folder() {
+        cuts(base_state, |w, ids| {
+            mkdir(w, ids[0], "sub").unwrap();
+        });
+    }
+
+    #[test]
+    fn removing_a_file() {
+        cuts(base_state, |w, ids| {
+            w.operate(1026, NOW, |op| op.remove(ids[1])).unwrap();
+        });
+    }
+
+    #[test]
+    fn renaming_and_moving() {
+        cuts(base_state, |w, ids| {
+            w.operate(1026, NOW, |op| op.rename(ids[2], NodeId(ROOT_ID), "b2"))
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn overwriting() {
+        cuts(base_state, |w, ids| {
+            let d = pattern(33_000, 4);
+            w.operate(1026, NOW, |op| {
+                op.overwrite(
+                    ids[1],
+                    &mut &d[..],
+                    d.len() as u64,
+                    &NewTimes::default(),
+                    &mut |_| ControlFlow::Continue(()),
+                )
+            })
+            .unwrap();
+        });
+    }
+
+    /// A second transaction on the same open writer must not touch what the
+    /// first one committed (the `fresh` flags of every tree end with it).
+    #[test]
+    fn a_second_transaction_leaves_the_first_one_intact() {
+        let t = Sparse::fixture();
+        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        base_state(&mut w);
+        let before = t.snapshot();
+        let old = listing(&t);
+        t.clear_log();
+        put(&mut w, NodeId(ROOT_ID), "second", &pattern(9_000, 8)).unwrap();
+        w.commit(false).unwrap();
+        let log = t.log();
+        for cut in 0..=log.len() {
+            let c = Sparse::replay(&before, &log[..cut]);
+            let s = listing(&c);
+            assert!(s == old || s.contains("/second"), "cut {cut}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs apfsck in WSL"]
+    fn real_every_cut_of_every_operation_passes_apfsck() {
+        cuts_with(
+            base_state,
+            |w, ids| {
+                put(w, ids[0], "new", &pattern(70_000, 9)).unwrap();
+            },
+            Some("create"),
+        );
+        cuts_with(
+            base_state,
+            |w, ids| {
+                mkdir(w, ids[0], "sub").unwrap();
+            },
+            Some("mkdir"),
+        );
+        cuts_with(
+            base_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| op.remove(ids[1])).unwrap();
+            },
+            Some("remove"),
+        );
+        cuts_with(
+            base_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| op.rename(ids[2], NodeId(ROOT_ID), "b2"))
+                    .unwrap();
+            },
+            Some("rename"),
+        );
+        cuts_with(
+            base_state,
+            |w, ids| {
+                let d = pattern(33_000, 4);
+                w.operate(1026, NOW, |op| {
+                    op.overwrite(
+                        ids[1],
+                        &mut &d[..],
+                        d.len() as u64,
+                        &NewTimes::default(),
+                        &mut |_| ControlFlow::Continue(()),
+                    )
+                })
+                .unwrap();
+            },
+            Some("overwrite"),
+        );
+    }
+}
+
+#[test]
+fn checkpoints_with_changing_run_lengths_wrap_and_leave_gaps_and_stay_valid() {
+    // Many separate frees in one transaction make the main free queue grow a
+    // node, so a checkpoint's data run gets longer (6 blocks, not 4).
+    let t = Sparse::fixture();
+    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let root = NodeId(ROOT_ID);
+    let mut lens = std::collections::BTreeSet::new();
+    let mut jumped = false;
+    let mut wrapped = false;
+    let mut prev = {
+        let (cp, _) = w.checkpoints();
+        (cp.data.index, cp.data.len)
+    };
+    for round in 0..10u32 {
+        let mut ids = Vec::new();
+        for i in 0..500 {
+            ids.push(put(&mut w, root, &format!("r{round}f{i}"), &pattern(1, i as u8)).unwrap());
+        }
+        w.commit(false).unwrap();
+        for i in (0..500).step_by(2) {
+            w.operate(1026, NOW, |op| op.remove(ids[i])).unwrap();
+        }
+        // Each of these commits may be the long one.
+        for step in 0..(9 + round) {
+            if step == 0 {
+                w.commit(false).unwrap();
+            } else {
+                w.commit(true).unwrap();
+            }
+            let (cp, _) = w.checkpoints();
+            let now = (cp.data.index, cp.data.len);
+            lens.insert(now.1);
+            // A wrap to the start, and a gap in the middle of the ring.
+            if now.0 == 0 && prev.0 != 0 {
+                wrapped = true;
+            }
+            if now.0 > prev.0 + prev.1 {
+                jumped = true;
+            }
+            prev = now;
+        }
+        for i in (1..500).step_by(2) {
+            w.operate(1026, NOW, |op| op.remove(ids[i])).unwrap();
+        }
+        w.commit(false).unwrap();
+        if jumped && wrapped && round > 4 {
+            break;
+        }
+    }
+    assert!(
+        lens.len() > 1,
+        "the data run never changed length: {lens:?}"
+    );
+    assert!(jumped && wrapped, "no wrap or gap ({lens:?})");
+    // The run that does not fit before the ring's end: `tx::tests::a_run_that_does_not_fit_before_the_rings_end_starts_over_at_zero`.
+    checked(&t);
+    if std::env::var_os("ATLAS_APFS_APFSCK").is_some() {
+        assert_eq!(t.apfsck_in_wsl("a4-ring-gap.img"), "", "apfsck");
+    }
+    let c = ContainerWriter::open(t.clone()).unwrap();
+    assert_eq!(c.xid(), w.xid());
+}
+
+/// Blocks in the checkpoint data ring of the fixture.
+fn w_data_blocks(t: &Arc<Sparse>) -> u64 {
+    let b0 = t.block(0);
+    u64::from(u32::from_le_bytes(b0[148..152].try_into().unwrap()))
+}
+
+#[test]
+#[ignore = "needs apfsck in WSL and ~/a1/a3-1G.img"]
+fn real_a_chunk_emptied_by_a_remove_keeps_its_bitmap_block() {
+    // Three files of 150 MB fill more than one 128 MiB chunk of the 1 GiB
+    // container; removing them frees whole chunks again.
+    let target = crate::write::testkit::wsl_copy("a3-1G", "emptied");
+    let mut w = ContainerWriter::open(target.clone()).unwrap();
+    let oid = w.fs_oids()[0];
+    let root = NodeId(ROOT_ID);
+    let mut ids = Vec::new();
+    for i in 0..3u8 {
+        let data = pattern(150_000_000, i);
+        ids.push(
+            w.operate(oid, NOW, |op| {
+                op.create_file(
+                    root,
+                    &format!("big{i}"),
+                    &mut &data[..],
+                    data.len() as u64,
+                    &NewTimes::default(),
+                    None,
+                    &mut |_| ControlFlow::Continue(()),
+                )
+            })
+            .unwrap(),
+        );
+        w.commit(false).unwrap();
+    }
+    assert_eq!(
+        crate::write::testkit::apfsck_wsl("emptied"),
+        "",
+        "after the creates"
+    );
+    let used_chunks = |w: &ContainerWriter| {
+        w.space()
+            .chunk_summary()
+            .iter()
+            .filter(|c| c.1 < c.0)
+            .count()
+    };
+    let before = used_chunks(&w);
+    assert!(before >= 3, "the files did not fill chunks: {before}");
+    for id in ids {
+        w.operate(oid, NOW, |op| op.remove(id)).unwrap();
+        w.commit(false).unwrap();
+    }
+    for _ in 0..4 {
+        w.commit(true).unwrap();
+    }
+    // Chunks went back to all free and still own their bitmap block.
+    let emptied = w
+        .space()
+        .chunk_summary()
+        .iter()
+        .filter(|c| c.1 == c.0 && c.2 != 0)
+        .count();
+    assert!(
+        emptied >= 2,
+        "no chunk was emptied: {:?}",
+        w.space().chunk_summary()
+    );
+    assert_eq!(
+        crate::write::testkit::apfsck_wsl("emptied"),
+        "",
+        "after the removes"
+    );
+    let r = crate::check::check(target).unwrap();
+    assert!(r.is_clean(), "{:?}", r.errors);
+}
+
+#[test]
+fn what_the_writer_does_not_know_is_kept_when_an_object_is_rewritten() {
+    // Design §3: unknown extended fields of an inode and unknown record types
+    // are moved, never dropped; only a tree flag it does not know refuses.
+    use crate::write::recs::{Field, key};
+    let t = Sparse::fixture();
+    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let f = put(&mut w, NodeId(ROOT_ID), "f", &pattern(5000, 1)).unwrap();
+    let unknown = Field {
+        kind: 0x77,
+        flags: 0x0,
+        data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+    };
+    let rec_key = key(f.0, 0xE);
+    w.operate(1026, NOW, |op| {
+        let mut ino = op.need_inode(f.0)?;
+        ino.set_field(unknown.clone());
+        op.put_inode(f.0, &ino, crate::write::btree::PutMode::Replace)?;
+        // A record of a type this writer has no name for, in the same tree.
+        op.fs_put(&rec_key, &[9; 12], crate::write::btree::PutMode::Insert)
+    })
+    .unwrap();
+    w.commit(false).unwrap();
+    // Rewrites that touch the inode and its tree: overwrite, rename, times.
+    let d = pattern(12_000, 2);
+    w.operate(1026, NOW, |op| {
+        op.overwrite(
+            f,
+            &mut &d[..],
+            d.len() as u64,
+            &NewTimes::default(),
+            &mut |_| ControlFlow::Continue(()),
+        )?;
+        op.rename(f, NodeId(ROOT_ID), "g")
+    })
+    .unwrap();
+    for i in 0..300 {
+        put(&mut w, NodeId(ROOT_ID), &format!("filler-{i:04}"), b"x").unwrap();
+    }
+    w.commit(false).unwrap();
+    w.operate(1026, NOW, |op| {
+        assert_eq!(op.need_inode(f.0)?.field(0x77), Some(&unknown));
+        assert_eq!(op.fs_get(&rec_key)?, Some(vec![9; 12]));
+        Ok(())
+    })
+    .unwrap();
+    checked(&t);
 }

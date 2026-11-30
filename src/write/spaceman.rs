@@ -255,6 +255,21 @@ fn word(raw: &[u8], at: usize) -> Result<u32> {
 }
 
 impl SpacemanWriter {
+    /// Where the chunk-info address blocks are (none on small containers).
+    #[cfg(test)]
+    pub(crate) fn cab_addrs(&self) -> Vec<u64> {
+        self.cab_addrs.clone()
+    }
+
+    /// Per chunk: (blocks, free, bitmap block), for tests.
+    #[cfg(test)]
+    pub(crate) fn chunk_summary(&self) -> Vec<(u32, u32, u64)> {
+        self.chunks
+            .iter()
+            .map(|c| (c.blocks, c.free, c.bitmap_addr))
+            .collect()
+    }
+
     /// Parses the space manager object `raw` (read from its checkpoint slot)
     /// and checks it against the bitmaps and chunk-info blocks on `blocks`.
     pub fn load(raw: Vec<u8>, blocks: &Blocks) -> Result<Self> {

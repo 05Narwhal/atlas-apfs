@@ -236,6 +236,12 @@ fn read_ephemeral(blocks: &Blocks, entry: &MapEntry) -> Result<Vec<u8>> {
 }
 
 impl ContainerWriter {
+    /// The space manager, for tests that look inside it.
+    #[cfg(test)]
+    pub(crate) fn space(&self) -> &SpacemanWriter {
+        &self.sm
+    }
+
     /// Opens the container in `target` for writing: the reader's mount, then
     /// the container-level refusals of design §3, all before anything is written.
     pub(crate) fn open(target: Arc<dyn BlockTarget>) -> Result<Self> {

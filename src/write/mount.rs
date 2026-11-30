@@ -50,8 +50,10 @@ pub struct ApfsWrite {
 pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> Result<ApfsWrite> {
     let mut w = ContainerWriter::open(Arc::clone(&target))?;
     let mut volumes = Vec::new();
+    let mut reserves = false;
     for oid in w.fs_oids() {
         let raw = w.volume_superblock(oid)?;
+        reserves |= le_u64(&raw, SB_RESERVE).unwrap_or(1) != 0;
         let sb = ApfsSuperblock::parse(&raw, 0, w.xid());
         volumes.push(match sb {
             Ok(sb) => WriteVolume {
@@ -66,6 +68,14 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> R
             },
         });
     }
+    // A volume that reserves blocks takes them out of what the others may use
+    // (design §5.1); that accounting is not written, so nothing is written in
+    // a container where any volume holds a reserve.
+    if reserves {
+        for v in volumes.iter_mut().filter(|v| v.refusal.is_none()) {
+            v.refusal = Some(RESERVE_REFUSAL.into());
+        }
+    }
     Ok(ApfsWrite {
         shared: Arc::new(Shared {
             writer: Mutex::new(w),
@@ -75,6 +85,10 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> R
         volumes,
     })
 }
+
+/// `apfs_fs_reserve_block_count` in the volume superblock.
+const SB_RESERVE: usize = 72;
+const RESERVE_REFUSAL: &str = "A volume of this disk reserves space for itself: write it on a Mac";
 
 /// Why a volume may not be written, from its superblock (design §3).
 fn volume_refusal(sb: &ApfsSuperblock, raw: &[u8]) -> Option<&'static str> {
@@ -200,6 +214,69 @@ mod tests {
         w.close().unwrap();
     }
 
+    fn bytes(fs: &dyn atlas_fs_core::fs::FileSystem, node: atlas_fs_core::fs::NodeId) -> Vec<u8> {
+        let src = fs.open(node, atlas_fs_core::fs::Stream::Data).unwrap();
+        let mut buf = vec![0u8; src.len() as usize];
+        src.read_at(0, &mut buf).unwrap();
+        buf
+    }
+
+    /// The six operations through the traits the app uses, read back through
+    /// the same object, then checked by our checker (and `apfsck` when
+    /// `ATLAS_APFS_APFSCK` is set).
+    #[test]
+    fn the_volume_takes_the_six_operations_through_the_traits_and_reads_them_back() {
+        use atlas_fs_core::fs::{FileSystem, NewTimes};
+        let t = Sparse::fixture();
+        let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+        let v = w.volume(0).unwrap();
+        let wr = v.writer().expect("the volume is writable");
+        let root = v.root();
+        let none = NewTimes::default();
+        let go = &mut |_: u64| std::ops::ControlFlow::Continue(());
+        let dir = wr.create_dir(root, "docs", &none).unwrap();
+        let data: Vec<u8> = (0..30_000u32).map(|i| (i % 251) as u8).collect();
+        let f = wr
+            .create_file(dir, "a.bin", &mut &data[..], data.len() as u64, &none, go)
+            .unwrap();
+        // A read sees what was just written, with no commit by the caller.
+        assert_eq!(v.lookup(dir, "a.bin").unwrap(), Some(f));
+        assert_eq!(bytes(&*v, f), data);
+        let newer: Vec<u8> = (0..9_000u32).map(|i| (i % 13) as u8).collect();
+        wr.overwrite(f, &mut &newer[..], newer.len() as u64, &none, go)
+            .unwrap();
+        assert_eq!(bytes(&*v, f), newer);
+        wr.rename(f, root, "moved.bin").unwrap();
+        assert_eq!(v.lookup(dir, "a.bin").unwrap(), None);
+        assert_eq!(v.lookup(root, "moved.bin").unwrap(), Some(f));
+        assert!(wr.check_name(root, "moved.bin").is_err());
+        assert!(wr.check_name(root, "fresh").is_ok());
+        let g = wr
+            .create_file(root, "gone", &mut &data[..10], 10, &none, go)
+            .unwrap();
+        wr.remove(g).unwrap();
+        assert_eq!(v.lookup(root, "gone").unwrap(), None);
+        // Things the trait offers that this unit does not build say so.
+        let s = wr.write_support(f);
+        assert!(!matches!(s.links, atlas_fs_core::fs::Allowed::Yes));
+        wr.close().unwrap();
+        wr.create_dir(root, "kept", &none).unwrap();
+        // Ending the mount commits that too; the volume then refuses writes.
+        w.close().unwrap();
+        assert!(wr.create_dir(root, "late", &none).is_err());
+        assert!(crate::check::check(t.clone()).unwrap().is_clean());
+        // A new mount of the same bytes sees the committed state.
+        let w2 = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+        let v2 = w2.volume(0).unwrap();
+        assert_eq!(v2.lookup(root, "moved.bin").unwrap(), Some(f));
+        assert!(v2.lookup(root, "kept").unwrap().is_some());
+        assert!(v2.lookup(root, "late").unwrap().is_none());
+        assert_eq!(bytes(&*v2, f), newer);
+        if std::env::var_os("ATLAS_APFS_APFSCK").is_some() {
+            assert_eq!(t.apfsck_in_wsl("a4-volume.img"), "", "apfsck");
+        }
+    }
+
     #[test]
     fn volumes_the_design_refuses_say_why() {
         let t = Sparse::fixture();
@@ -230,5 +307,24 @@ mod tests {
         assert!(refusal(&|r| r[56..64].copy_from_slice(&0x1000u64.to_le_bytes())).is_some());
         // A read-only-compatible feature the reader ignores.
         assert!(refusal(&|r| r[48..56].copy_from_slice(&1u64.to_le_bytes())).is_some());
+    }
+
+    #[test]
+    fn a_reserve_on_any_volume_refuses_writing_in_the_container() {
+        let t = Sparse::fixture();
+        // The volume superblock is a virtual object: rewrite it through the writer.
+        let mut cw = ContainerWriter::open(t.clone()).unwrap();
+        cw.edit_volume_superblock(1026, |sb| {
+            sb[SB_RESERVE..SB_RESERVE + 8].copy_from_slice(&1000u64.to_le_bytes());
+        })
+        .unwrap();
+        cw.commit(false).unwrap();
+        drop(cw);
+        let w = mount_writable(t, WriteOptions::default()).unwrap();
+        assert_eq!(w.volumes()[0].refusal.as_deref(), Some(RESERVE_REFUSAL));
+        assert!(matches!(
+            w.volume(0),
+            Err(atlas_fs_core::error::Error::ReadOnly { .. })
+        ));
     }
 }
