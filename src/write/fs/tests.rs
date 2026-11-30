@@ -1496,3 +1496,104 @@ fn real_the_fold_table_test_is_sensitive_to_a_wrong_fold() {
     }
     hash::ALLOW_REFUSED.store(false, SeqCst);
 }
+
+/// Does apfsck check the directory statistics a folder may carry
+/// (`INO_EXT_TYPE_DIR_STATS`, kept when `INODE_MAINTAIN_DIR_STATS` is set)?
+/// A folder with one file of 5 bytes and one sub-folder; the statistics are
+/// right or wrong in one field at a time.
+#[test]
+#[ignore = "an experiment: needs apfsck in WSL"]
+fn real_directory_statistics_variants() {
+    const MAINTAIN: u64 = 0x2;
+    let cases: Vec<(&str, bool, Option<[u64; 4]>)> = vec![
+        ("no-stats", false, None),
+        ("flag-only", true, None),
+        ("stats-no-flag", false, Some([2, 5, 0, 0])),
+        ("right", true, Some([2, 5, 0, 0])),
+        ("wrong-children", true, Some([7, 5, 0, 0])),
+        ("wrong-size", true, Some([2, 999, 0, 0])),
+        ("wrong-key", true, Some([2, 5, 12345, 0])),
+        ("wrong-gen", true, Some([2, 5, 0, 77])),
+    ];
+    let mut report = String::new();
+    for (tag, flag, stats) in cases {
+        let t = Sparse::fixture();
+        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let root = NodeId(ROOT_ID);
+        let d = mkdir(&mut w, root, "d").unwrap();
+        put(&mut w, d, "f", b"hello").unwrap();
+        mkdir(&mut w, d, "sub").unwrap();
+        w.operate(1026, NOW, |op| {
+            let mut ino = op.need_inode(d.0)?;
+            if flag {
+                ino.set_u64(I_FLAGS, ino.u64_at(I_FLAGS) | MAINTAIN);
+            }
+            if let Some(s) = stats {
+                let mut data = Vec::new();
+                for v in s {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+                ino.set_field(Field {
+                    kind: X_DIR_STATS,
+                    flags: XF_SYSTEM_FIELD,
+                    data,
+                });
+            }
+            op.put_inode(d.0, &ino, PutMode::Replace)
+        })
+        .unwrap();
+        w.commit(false).unwrap();
+        let out = t.apfsck_in_wsl(&format!("a5-ds-{tag}.img"));
+        report.push_str(&format!("{tag}: apfsck {out:?}\n"));
+    }
+    println!("{report}");
+}
+
+#[test]
+fn a_folder_that_keeps_directory_statistics_is_not_changed_in_or_below() {
+    let t = Sparse::fixture();
+    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let root = NodeId(ROOT_ID);
+    let d = mkdir(&mut w, root, "d").unwrap();
+    let sub = mkdir(&mut w, d, "sub").unwrap();
+    let f = put(&mut w, sub, "f", b"hello").unwrap();
+    let outside = put(&mut w, root, "outside", b"x").unwrap();
+    w.operate(1026, NOW, |op| {
+        let mut ino = op.need_inode(d.0)?;
+        ino.set_u64(I_FLAGS, ino.u64_at(I_FLAGS) | INODE_MAINTAIN_DIR_STATS);
+        op.put_inode(d.0, &ino, PutMode::Replace)
+    })
+    .unwrap();
+    w.commit(false).unwrap();
+    let no = |r: Result<()>| {
+        assert!(
+            matches!(&r, Err(Error::ReadOnly { reason }) if reason.contains("statistics")),
+            "{r:?}"
+        );
+    };
+    let n = NewTimes::default();
+    // In the folder and below it: refused, and nothing changes.
+    for parent in [d, sub] {
+        no(w.operate(1026, NOW, |op| op.create_dir(parent, "x", None, &n)).map(|_| ()));
+        no(put(&mut w, parent, "x", b"1").map(|_| ()));
+        no(w.operate(1026, NOW, |op| op.create_symlink(parent, "x", "t", &n)).map(|_| ()));
+        no(w.operate(1026, NOW, |op| op.link(outside, parent, "x")));
+        no(w.operate(1026, NOW, |op| op.rename(outside, parent, "x")));
+    }
+    no(w.operate(1026, NOW, |op| op.remove(f)));
+    no(w.operate(1026, NOW, |op| op.remove_name(sub, "f")));
+    no(w.operate(1026, NOW, |op| op.rename(f, root, "out")));
+    no(w.operate(1026, NOW, |op| {
+        op.overwrite(f, &mut &b"new"[..], 3, &n, &mut |_| ControlFlow::Continue(()))
+    }));
+    assert_eq!(w.commit(false).unwrap(), None);
+    // Elsewhere it works as before, and the flag itself is untouched.
+    put(&mut w, root, "elsewhere", b"ok").unwrap();
+    w.operate(1026, NOW, |op| op.remove(outside)).unwrap();
+    w.commit(false).unwrap();
+    w.operate(1026, NOW, |op| {
+        assert_ne!(op.need_inode(d.0)?.u64_at(I_FLAGS) & INODE_MAINTAIN_DIR_STATS, 0);
+        Ok(())
+    })
+    .unwrap();
+}

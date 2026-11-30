@@ -71,6 +71,8 @@ pub(crate) const XF_DO_NOT_COPY: u8 = 0x02;
 pub(crate) const XF_SYSTEM_FIELD: u8 = 0x20;
 pub(crate) const XF_USER_FIELD: u8 = 0x10;
 
+/// The folder keeps directory statistics (a record of its own; not written here).
+pub(crate) const INODE_MAINTAIN_DIR_STATS: u64 = 0x2;
 pub(crate) const INODE_WAS_CLONED: u64 = 0x10;
 pub(crate) const INODE_IS_SPARSE: u64 = 0x200;
 pub(crate) const INODE_WAS_EVER_CLONED: u64 = 0x400;

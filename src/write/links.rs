@@ -212,6 +212,7 @@ impl Op<'_> {
             return Err(Error::NotFound { node: parent.0 });
         };
         let id = le_u64(&dval, 0).ok_or_else(|| bad("directory record"))?;
+        self.check_no_dir_stats(parent.0)?;
         let mut ino = self.need_inode(id)?;
         let names = ino.nchildren();
         let sibs = if ino.is_dir() {

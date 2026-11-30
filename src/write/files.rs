@@ -501,6 +501,7 @@ impl Op<'_> {
             return Err(Error::NotEmpty);
         }
         let parent = ino.parent();
+        self.check_no_dir_stats(parent)?;
         let mut pino = self.need_inode(parent)?;
         let dkey = self
             .drec_key_of(parent, id, ino.name().as_deref())?
@@ -570,6 +571,8 @@ impl Op<'_> {
             return Err(Error::NotADirectory { node: new_parent.0 });
         }
         let old_parent = ino.parent();
+        self.check_no_dir_stats(old_parent)?;
+        self.check_no_dir_stats(new_parent.0)?;
         if ino.is_dir() {
             // A folder cannot move into itself: walk up from the target.
             let mut at = new_parent.0;
@@ -661,6 +664,7 @@ impl Op<'_> {
         if !ino.is_file() {
             return Err(Error::unsupported("overwriting this kind of item"));
         }
+        self.check_no_dir_stats(ino.parent())?;
         let extents = self.new_data(len, data, progress)?;
         let own = ino.private_id();
         let blocks: u64 = extents.iter().map(|e| e.count).sum();

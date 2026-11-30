@@ -398,8 +398,35 @@ impl Op<'_> {
         Ok(NodeId(id))
     }
 
+    /// Refuses a change in or below a folder that keeps directory statistics
+    /// (`INODE_MAINTAIN_DIR_STATS`): their record (children, total size, a
+    /// chained key, a generation) is not written by this writer, and macOS
+    /// keeps it exact up the tree. `apfsck` is silent on a stale one (it
+    /// checks the flag, not the numbers), so the writer says no instead of
+    /// leaving numbers that are wrong. Walks from `folder` to the root.
+    pub(crate) fn check_no_dir_stats(&mut self, folder: u64) -> Result<()> {
+        let mut at = folder;
+        for _ in 0..4096 {
+            if at < FIRST_USER_ID && at != ROOT_ID {
+                return Ok(());
+            }
+            let ino = self.need_inode(at)?;
+            if ino.u64_at(I_FLAGS) & INODE_MAINTAIN_DIR_STATS != 0 {
+                return Err(super::tx::read_only(
+                    "This folder keeps statistics that Disk Atlas does not update yet: change it on a Mac",
+                ));
+            }
+            if at == ROOT_ID {
+                return Ok(());
+            }
+            at = ino.parent();
+        }
+        Err(bad("folders nested without end"))
+    }
+
     /// Fails before any change when `name` cannot be created in `parent`.
     pub(crate) fn check_new_name(&mut self, parent: u64, name: &str) -> Result<()> {
+        self.check_no_dir_stats(parent)?;
         if let Some(why) = hash::name_problem(name, self.vol.rules) {
             return Err(Error::InvalidName { reason: why.into() });
         }
