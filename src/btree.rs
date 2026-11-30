@@ -371,7 +371,7 @@ impl Node {
     }
 
     /// The child id stored in index entry `i`.
-    fn child(&self, i: usize) -> Option<u64> {
+    pub(crate) fn child(&self, i: usize) -> Option<u64> {
         le_u64(self.value(i)?, 0)
     }
 

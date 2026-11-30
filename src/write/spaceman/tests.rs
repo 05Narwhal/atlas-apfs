@@ -371,7 +371,7 @@ fn a_hundred_commits_on_the_smallest_pool_never_run_out_and_always_reload() {
         let again = SpacemanWriter::load(without_queues(&plan.spaceman), &b)
             .unwrap_or_else(|e| panic!("tx {x}: {e:?}"));
         assert_eq!(again.free_count(), sm.free_count(), "tx {x}");
-        assert_eq!(again.ip_slot, sm.ip_slot);
+        assert_eq!(again.ip_live, sm.ip_live);
         prev = got;
     }
     let in_use = 16384 - sm.free_count();
@@ -576,7 +576,7 @@ fn a_commit_without_pool_room_changes_nothing() {
         sm.alloc(&b, 5, 4).unwrap();
     }
     let before = sm.emit(None);
-    let (cibs, slot, head) = (sm.cib_addrs.clone(), sm.ip_slot, sm.ip_head);
+    let (cibs, slot, head) = (sm.cib_addrs.clone(), sm.ip_live.clone(), sm.ip_head);
     let r = sm.commit(2);
     assert!(matches!(
         r,
@@ -587,7 +587,7 @@ fn a_commit_without_pool_room_changes_nothing() {
     ));
     assert_eq!(sm.emit(None), before);
     assert_eq!(
-        (sm.cib_addrs.clone(), sm.ip_slot, sm.ip_head),
+        (sm.cib_addrs.clone(), sm.ip_live.clone(), sm.ip_head),
         (cibs, slot, head)
     );
     assert!(sm.chunks.iter().all(|c| c.dirty));
@@ -703,12 +703,12 @@ fn real_mkapfs_commit_for_apfsck() {
             let mut plan = sm.commit(1).unwrap();
             // The free queue trees are A2's: stand in for "released" by clearing the
             // old homes in the pool bitmap, so the pool shows what apfsck can check.
-            let ip_slot = plan.writes.last_mut().unwrap();
+            let ip_live = plan.writes.last_mut().unwrap();
             for e in sm.queued().1 {
-                set_bit(&mut ip_slot.data, e.paddr - sm.ip_base, false);
+                set_bit(&mut ip_live.data, e.paddr - sm.ip_base, false);
             }
             sm.ip_queue.clear();
-            sm.ip_bitmap = ip_slot.data.clone();
+            sm.ip_bitmap = ip_live.data.clone();
             for w in &plan.writes {
                 f.seek(SeekFrom::Start(w.paddr * BS as u64)).unwrap();
                 f.write_all(&w.data).unwrap();

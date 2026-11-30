@@ -49,7 +49,7 @@ const INCOMPAT_EXTENT_PREALLOC: u64 = 0x80;
 const INCOMPAT_SECONDARY_FSROOT: u64 = 0x100;
 
 /// `apfs_fs_flags`: the volume is not encrypted.
-const FS_UNENCRYPTED: u64 = 0x1;
+pub(crate) const FS_UNENCRYPTED: u64 = 0x1;
 
 /// Inode internal flag: the file is sparse; missing extents read as zeros.
 const INODE_IS_SPARSE: u64 = 0x200;

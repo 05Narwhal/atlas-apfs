@@ -70,6 +70,7 @@ use atlas_fs_core::io::block::BlockSource;
 
 pub(crate) mod btree;
 pub(crate) mod bytes;
+pub mod check;
 pub(crate) mod container;
 #[cfg(test)]
 mod fuzz_seeds;
@@ -92,6 +93,7 @@ pub mod volume;
 pub(crate) mod write;
 
 pub use volume::Volume;
+pub use write::mount::{ApfsWrite, WriteOptions, WriteVolume, mount_writable};
 
 use container::Container;
 use object::TYPE_FS;

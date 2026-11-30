@@ -88,6 +88,24 @@ fn no_space(needed: u64, free: u64, what: &'static str) -> SpaceError {
     SpaceError::Fs(Error::NoSpace { needed, free, what })
 }
 
+/// The space manager's account of the container, for the checker.
+#[derive(Debug)]
+pub(crate) struct Audit {
+    /// Bit `b` set: block `b` of the main device is marked used.
+    pub main_used: Vec<u64>,
+    /// Pool blocks marked used.
+    pub pool_used: Vec<u64>,
+    /// Chunk bitmaps, chunk-info and address blocks (all in the pool).
+    pub structure: Vec<u64>,
+    /// `(first block, count)` of the internal pool.
+    pub pool: (u64, u64),
+    /// `(first block, slots)` of the pool bitmap ring.
+    pub pool_bitmaps: (u64, u64),
+    pub free: u64,
+    /// Queued frees: main device, pool.
+    pub queued: (Vec<FreeEntry>, Vec<FreeEntry>),
+}
+
 /// A run of blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Extent {
@@ -155,8 +173,11 @@ pub(crate) struct SpacemanWriter {
     ip_count: u64,
     ip_bm_base: u64,
     ip_slots: usize,
+    /// Blocks of one pool bitmap slot (`ip_bm_size_in_blocks`).
+    ip_bm_blocks: usize,
     ip_bitmap: Vec<u8>,
-    ip_slot: usize,
+    /// The ring blocks holding the live pool bitmap, in bitmap order.
+    ip_live: Vec<u16>,
     ip_xid: u64,
     ip_head: u16,
     ip_tail: u16,
@@ -310,13 +331,11 @@ impl SpacemanWriter {
         let ip_count = block_field(&raw, SM_IP_BLOCK_COUNT)?;
         let ip_bm_base = block_field(&raw, SM_IP_BM_BASE)?;
         let ip_slots = word(&raw, SM_IP_BM_BLOCK_COUNT)? as usize;
-        if word(&raw, SM_IP_BM_SIZE_BLOCKS)? != 1 {
-            return Err(SpaceError::Unsupported(
-                "internal pool bitmap of more than one block",
-            ));
-        }
+        let ip_bm_blocks = word(&raw, SM_IP_BM_SIZE_BLOCKS)? as usize;
         if ip_count == 0
-            || ip_count > bs as u64 * 8
+            || ip_bm_blocks == 0
+            || ip_bm_blocks > 64
+            || ip_count > bs as u64 * 8 * ip_bm_blocks as u64
             || ip_base
                 .checked_add(ip_count)
                 .is_none_or(|e| e > block_count)
@@ -425,14 +444,29 @@ impl SpacemanWriter {
         // The internal pool: its bitmap slot, its ring, and every block the space manager
         // keeps there is marked.
         let slot_at = word(&raw, SM_IP_BITMAP_OFFSET)? as usize;
-        let ip_slot = word(&raw, slot_at)? as usize;
+        // The live bitmap's blocks: `ip_bm_size_in_blocks` ring positions (measured on a
+        // 2 TiB `mkapfs` container: the ring has one entry per block, not per bitmap).
+        let ip_live: Vec<u16> = (0..ip_bm_blocks)
+            .map(|k| le_u16(&raw, slot_at + k * 2).ok_or(SpaceError::Damaged("pool bitmap slot")))
+            .collect::<Result<_>>()?;
         let ip_xid = block_field(&raw, word(&raw, SM_IP_XID_OFFSET)? as usize)?;
-        if ip_slot >= ip_slots {
+        if ip_live.iter().any(|&l| l as usize >= ip_slots)
+            || ip_live
+                .iter()
+                .enumerate()
+                .any(|(i, l)| ip_live[..i].contains(l))
+        {
             return Err(SpaceError::Damaged("pool bitmap slot"));
         }
-        let ip_bitmap = blocks
-            .block(ip_bm_base + ip_slot as u64)
-            .map_err(|_| SpaceError::Damaged("pool bitmap"))?;
+        let mut ip_bitmap = vec![0u8; bs * ip_bm_blocks];
+        for (k, &l) in ip_live.iter().enumerate() {
+            blocks
+                .read(
+                    ip_bm_base + u64::from(l),
+                    &mut ip_bitmap[k * bs..(k + 1) * bs],
+                )
+                .map_err(|_| SpaceError::Damaged("pool bitmap"))?;
+        }
         for &a in &ip_used {
             if !ip_in_pool(a) || !bit(&ip_bitmap, a - ip_base) {
                 return Err(SpaceError::Damaged(
@@ -452,7 +486,7 @@ impl SpacemanWriter {
         let mut last = RING_END;
         while at != RING_END {
             steps += 1;
-            if at as usize >= ip_slots || at as usize == ip_slot || steps > ip_slots {
+            if at as usize >= ip_slots || ip_live.contains(&at) || steps > ip_slots {
                 return Err(SpaceError::Damaged("pool ring list"));
             }
             last = at;
@@ -534,8 +568,9 @@ impl SpacemanWriter {
             ip_count,
             ip_bm_base,
             ip_slots,
+            ip_bm_blocks,
             ip_bitmap,
-            ip_slot,
+            ip_live,
             ip_xid,
             ip_head,
             ip_tail,
@@ -557,6 +592,49 @@ impl SpacemanWriter {
     /// Free blocks on the main device, as the chunk counts have them now.
     pub fn free_count(&self) -> u64 {
         self.chunks.iter().map(|c| u64::from(c.free)).sum()
+    }
+
+    /// What the checker compares the reachable blocks with (design §9.1).
+    pub fn audit(&mut self, blocks: &Blocks) -> Result<Audit> {
+        let mut main_used = vec![0u64; (self.block_count as usize).div_ceil(64)];
+        for ci in 0..self.chunks.len() {
+            let (first, n) = (self.chunks[ci].first, u64::from(self.chunks[ci].blocks));
+            let bm = self.bitmap(blocks, ci)?.clone();
+            for b in 0..n {
+                if bit(&bm, b) {
+                    let at = first + b;
+                    main_used[(at / 64) as usize] |= 1 << (at % 64);
+                }
+            }
+        }
+        let mut pool_used = Vec::new();
+        for b in 0..self.ip_count {
+            if bit(&self.ip_bitmap, b) {
+                pool_used.push(self.ip_base + b);
+            }
+        }
+        let mut structure: Vec<u64> = self
+            .chunks
+            .iter()
+            .map(|c| c.bitmap_addr)
+            .filter(|&a| a != 0)
+            .collect();
+        structure.extend(&self.cib_addrs);
+        structure.extend(&self.cab_addrs);
+        Ok(Audit {
+            main_used,
+            pool_used,
+            structure,
+            pool: (self.ip_base, self.ip_count),
+            pool_bitmaps: (self.ip_bm_base, self.ip_slots as u64),
+            free: self.free_count(),
+            queued: self.queued(),
+        })
+    }
+
+    /// True when a commit would write something: a chunk changed.
+    pub fn is_dirty(&self) -> bool {
+        self.chunks.iter().any(|c| c.dirty)
     }
 
     /// Free blocks in the internal pool.
@@ -1016,7 +1094,9 @@ impl SpacemanWriter {
         let xid_at = le_u32(&r, SM_IP_XID_OFFSET).unwrap_or(0) as usize;
         put64(&mut r, xid_at, self.ip_xid);
         let slot_at = le_u32(&r, SM_IP_BITMAP_OFFSET).unwrap_or(0) as usize;
-        r[slot_at..slot_at + 4].copy_from_slice(&(self.ip_slot as u32).to_le_bytes());
+        for (k, l) in self.ip_live.iter().enumerate() {
+            r[slot_at + k * 2..slot_at + k * 2 + 2].copy_from_slice(&l.to_le_bytes());
+        }
         let next_at = le_u32(&r, SM_IP_FREE_NEXT_OFFSET).unwrap_or(0) as usize;
         for (i, n) in self.ip_next.iter().enumerate() {
             r[next_at + i * 2..next_at + i * 2 + 2].copy_from_slice(&n.to_le_bytes());
@@ -1107,29 +1187,38 @@ impl SpacemanWriter {
                 data: self.cab_block(i, new, xid),
             });
         }
-        // The pool's bitmap goes to the head of the ring's free list; the slot
-        // it replaces joins the tail (never rewrite the live one).
-        if self.ip_head == RING_END {
-            return Err(no_space(1, 0, "internal pool full"));
+        // The pool's bitmap goes to the head of the ring's free list (as many ring
+        // blocks as the bitmap has); the blocks it replaces join the tail (never
+        // rewrite the live ones).
+        let bs = self.bs;
+        let mut new_live: Vec<u16> = Vec::new();
+        for _ in 0..self.ip_bm_blocks {
+            if self.ip_head == RING_END {
+                return Err(no_space(1, 0, "internal pool full"));
+            }
+            let b = self.ip_head;
+            self.ip_head = self.ip_next[b as usize];
+            // A live block has no successor: `apfsck` counts any other value as free (measured in A1).
+            self.ip_next[b as usize] = RING_END;
+            new_live.push(b);
         }
-        let new_slot = self.ip_head as usize;
-        self.ip_head = self.ip_next[new_slot];
-        // A live slot has no successor: `apfsck` counts any other value as free (measured in A1).
-        self.ip_next[new_slot] = RING_END;
-        let old_slot = self.ip_slot;
-        self.ip_next[old_slot] = RING_END;
-        if self.ip_head == RING_END {
-            self.ip_head = old_slot as u16;
-        } else {
-            self.ip_next[self.ip_tail as usize] = old_slot as u16;
+        for &old in &self.ip_live {
+            self.ip_next[old as usize] = RING_END;
+            if self.ip_head == RING_END {
+                self.ip_head = old;
+            } else {
+                self.ip_next[self.ip_tail as usize] = old;
+            }
+            self.ip_tail = old;
         }
-        self.ip_tail = old_slot as u16;
-        self.ip_slot = new_slot;
+        self.ip_live = new_live;
         self.ip_xid = xid;
-        writes.push(BlockWrite {
-            paddr: self.ip_bm_base + new_slot as u64,
-            data: self.ip_bitmap.clone(),
-        });
+        for (k, &b) in self.ip_live.iter().enumerate() {
+            writes.push(BlockWrite {
+                paddr: self.ip_bm_base + u64::from(b),
+                data: self.ip_bitmap[k * bs..(k + 1) * bs].to_vec(),
+            });
+        }
         for c in &mut self.chunks {
             c.dirty = false;
         }

@@ -5,6 +5,11 @@
 //! the public API in A3 and A7. Until then it is reached by tests only.
 
 pub(crate) mod btree;
+pub(crate) mod checkpoint;
 pub(crate) mod freequeue;
+pub(crate) mod mount;
 pub(crate) mod omap;
 pub(crate) mod spaceman;
+#[cfg(test)]
+pub(crate) mod testkit;
+pub(crate) mod tx;
