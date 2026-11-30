@@ -8,6 +8,8 @@
 //! test may write):
 //! `cargo test --release --lib write::timing -- --ignored --nocapture`.
 
+#![allow(clippy::print_stdout)]
+
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Instant;
