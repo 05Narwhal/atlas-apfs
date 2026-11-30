@@ -212,7 +212,11 @@ impl FileSystemWrite for VolumeWrite {
             s.remove = no("The top folder of a volume cannot be removed");
         }
         s.streams = Allowed::Yes;
-        s.links = no("Links are not written yet");
+        s.links = if dir {
+            no("A folder cannot have more than one name")
+        } else {
+            Allowed::Yes
+        };
         s.clone = no("Clones are not written yet");
         s.security = no("APFS keeps an owner and a mode, not permissions lists");
         s
@@ -314,6 +318,14 @@ impl FileSystemWrite for VolumeWrite {
 
     fn remove_xattr(&self, node: NodeId, name: &str) -> Result<()> {
         self.run(|op| op.remove_xattr(node, name))
+    }
+
+    fn link(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<()> {
+        self.run(|op| op.link(node, new_parent, name))
+    }
+
+    fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.run(|op| op.remove_name(parent, name))
     }
 
     fn create_link(

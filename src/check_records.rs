@@ -23,7 +23,8 @@ use crate::write::hash;
 use crate::write::recs::{
     I_BSD, I_FLAGS, INODE_HAS_FINDER_INFO, INODE_HAS_RSRC_FORK, INODE_IS_SPARSE,
     INODE_NO_RSRC_FORK, Ino, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, T_DIR_REC, T_DSTREAM_ID,
-    T_FILE_EXTENT, T_INODE, T_XATTR, X_SPARSE_BYTES, XATTR_DATA_EMBEDDED, XATTR_FILE_SYSTEM_OWNED,
+    T_FILE_EXTENT, T_INODE, T_SIBLING_LINK, T_SIBLING_MAP, T_XATTR, X_SPARSE_BYTES,
+    XATTR_DATA_EMBEDDED, XATTR_FILE_SYSTEM_OWNED, drec_sibling, parse_sibling_link,
 };
 use crate::write::xattr::{FINDER_INFO, RESOURCE_FORK, SYMLINK_XATTR};
 
@@ -76,6 +77,11 @@ pub(crate) fn check_records(
     let mut inodes: BTreeMap<u64, Ino> = BTreeMap::new();
     // (parent, file id, DT type) of every directory record.
     let mut drecs: Vec<(u64, u64, u16)> = Vec::new();
+    // (folder, name, item, sibling id) of every directory record.
+    let mut dnames: Vec<(u64, String, u64, Option<u64>)> = Vec::new();
+    // Sibling links by item: (sibling id, folder, name); sibling maps: id -> item.
+    let mut sib_links: HashMap<u64, Vec<(u64, u64, String)>> = HashMap::new();
+    let mut sib_maps: HashMap<u64, u64> = HashMap::new();
     let mut streams: HashMap<u64, Stream> = HashMap::new();
     let mut stream_records: HashMap<u64, u32> = HashMap::new();
     let mut xattr_streams: Vec<(u64, u64)> = Vec::new();
@@ -108,6 +114,14 @@ pub(crate) fn check_records(
                 }
                 let target = le_u64(v, 0).unwrap_or(0);
                 drecs.push((id, target, le_u16(v, 16).unwrap_or(0) & 0xF));
+                let sibling = match drec_sibling(v) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        err(format!("directory record {name:?} in {id}: {e}"));
+                        None
+                    }
+                };
+                dnames.push((id, name, target, sibling));
             }
             T_FILE_EXTENT => {
                 let logical = le_u64(k, 8).unwrap_or(0);
@@ -148,6 +162,18 @@ pub(crate) fn check_records(
             }
             T_DSTREAM_ID => {
                 stream_records.insert(id, le_u32(v, 0).unwrap_or(0));
+            }
+            T_SIBLING_LINK => match parse_sibling_link(v) {
+                Ok((parent, name)) => {
+                    sib_links
+                        .entry(id)
+                        .or_default()
+                        .push((le_u64(k, 8).unwrap_or(0), parent, name))
+                }
+                Err(e) => err(format!("inode {id}: a sibling link: {e}")),
+            },
+            T_SIBLING_MAP => {
+                sib_maps.insert(id, le_u64(v, 0).unwrap_or(0));
             }
             _ => {}
         }
@@ -211,11 +237,12 @@ pub(crate) fn check_records(
                     i.nchildren()
                 ));
             }
-        } else if i.nchildren() <= 1 {
+        } else {
             let have = names.get(&id).copied().unwrap_or(0);
-            if id >= FIRST_USER_ID && have != 1 {
+            let want = i64::from(i.nchildren().max(1));
+            if id >= FIRST_USER_ID && have != want {
                 err(format!(
-                    "inode {id}: {have} directory records name it, nlink is 1"
+                    "inode {id}: {have} directory records name it, nlink is {want}"
                 ));
             }
         }
@@ -266,6 +293,7 @@ pub(crate) fn check_records(
         }
     }
     check_xattrs(&inodes, &xattrs, &streams, &stream_records, &mut err);
+    check_links(&inodes, &dnames, &sib_links, &sib_maps, &mut err);
     for (at, have, what) in [
         (SB_NUM_FILES, files, "files"),
         (SB_NUM_DIRS, dirs, "folders"),
@@ -479,6 +507,82 @@ fn check_xattrs(
         }
         if link && i.dstream().is_some() {
             err(format!("inode {id}: a link with a data stream"));
+        }
+    }
+}
+
+/// Hard links: every name of an item with more than one has a sibling link, a
+/// sibling map and a sibling id on its directory record, all agreeing; the
+/// inode carries the primary name, the one with the lowest sibling id
+/// (design §6.3, measured with `apfsck`).
+fn check_links(
+    inodes: &BTreeMap<u64, Ino>,
+    dnames: &[(u64, String, u64, Option<u64>)],
+    sib_links: &HashMap<u64, Vec<(u64, u64, String)>>,
+    sib_maps: &HashMap<u64, u64>,
+    err: &mut dyn FnMut(String),
+) {
+    let by_name: HashMap<(u64, &str), (u64, Option<u64>)> = dnames
+        .iter()
+        .map(|(p, n, t, s)| ((*p, n.as_str()), (*t, *s)))
+        .collect();
+    let mut linked_ids: HashMap<u64, u64> = HashMap::new();
+    for (&id, i) in inodes {
+        if i.is_dir() || id < FIRST_USER_ID {
+            continue;
+        }
+        let mut links = sib_links.get(&id).cloned().unwrap_or_default();
+        links.sort_by_key(|l| l.0);
+        let names = usize::try_from(i.nchildren().max(1)).unwrap_or(1);
+        if names > 1 && links.len() != names {
+            err(format!(
+                "inode {id}: it has {names} names and {} sibling links",
+                links.len()
+            ));
+        }
+        if names == 1 && links.len() > 1 {
+            err(format!(
+                "inode {id}: one name and {} sibling links",
+                links.len()
+            ));
+        }
+        for (sid, parent, name) in &links {
+            linked_ids.insert(*sid, id);
+            if sib_maps.get(sid) != Some(&id) {
+                err(format!(
+                    "inode {id}: sibling {sid} has no sibling map for it"
+                ));
+            }
+            match by_name.get(&(*parent, name.as_str())) {
+                Some((t, s)) if *t == id && *s == Some(*sid) => {}
+                _ => err(format!(
+                    "inode {id}: sibling {sid} says it is {name:?} in {parent}, and no directory record there agrees"
+                )),
+            }
+        }
+        if let Some((_, parent, name)) = links.first()
+            && (i.parent() != *parent || i.name().as_deref() != Some(name.as_str()))
+        {
+            err(format!(
+                "inode {id}: its parent and name are not those of its primary name ({name:?} in {parent})"
+            ));
+        }
+        if links.is_empty() {
+            // A plain item: its directory record carries no sibling id.
+            for (p, n, t, s) in dnames {
+                if *t == id && s.is_some() {
+                    err(format!(
+                        "inode {id}: {n:?} in {p} has a sibling id and the item has no sibling links"
+                    ));
+                }
+            }
+        }
+    }
+    for (sid, target) in sib_maps {
+        if linked_ids.get(sid) != Some(target) {
+            err(format!(
+                "sibling map {sid} names inode {target}, which has no sibling link for it"
+            ));
         }
     }
 }

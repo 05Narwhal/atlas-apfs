@@ -514,8 +514,18 @@ impl Op<'_> {
             }
         }
         let own = ino.private_id();
+        // An item with one name may still carry the sibling records of it.
+        let sibs = if ino.is_dir() {
+            Vec::new()
+        } else {
+            self.siblings(id)?
+        };
+        if sibs.len() > 1 {
+            return Err(bad("an item with sibling links and one name"));
+        }
         // Changes.
         self.fs_remove(&dkey)?;
+        self.drop_siblings(id, &sibs)?;
         self.touch_parent(parent, &mut pino, -1)?;
         if ino.is_file() || ino.mode() & S_IFMT == S_IFLNK {
             self.release_stream(own)?;
@@ -586,10 +596,13 @@ impl Op<'_> {
         let old_key = self
             .drec_key_of(old_parent, id, ino.name().as_deref())?
             .ok_or_else(|| bad("an item without a directory record"))?;
-        let dt = match self.fs_get(&old_key)? {
-            Some(v) => le_u16(&v, 16).unwrap_or(0),
+        let old_val = match self.fs_get(&old_key)? {
+            Some(v) => v,
             None => return Err(bad("a directory record vanished")),
         };
+        let dt = le_u16(&old_val, 16).unwrap_or(0);
+        // An item with one name may carry the sibling records of it: they follow the name.
+        let sibling = drec_sibling(&old_val)?;
         let dt = if dt == 0 {
             if ino.is_dir() { DT_DIR } else { DT_REG }
         } else {
@@ -597,7 +610,22 @@ impl Op<'_> {
         };
         // Changes: the old record goes, the new one comes, the inode follows.
         self.fs_remove(&old_key)?;
-        self.add_drec(new_parent.0, new_name, id, dt)?;
+        match sibling {
+            Some(sid) => {
+                let k = hash::drec_key(new_parent.0, new_name, self.vol.rules);
+                self.fs_put(
+                    &k,
+                    &drec_value_linked(id, self.now, dt, sid),
+                    PutMode::Insert,
+                )?;
+                self.fs_put(
+                    &sibling_key(id, T_SIBLING_LINK, sid),
+                    &sibling_link_value(new_parent.0, new_name),
+                    PutMode::Replace,
+                )?;
+            }
+            None => self.add_drec(new_parent.0, new_name, id, dt)?,
+        }
         ino.set_u64(I_PARENT, new_parent.0);
         ino.set_name(new_name);
         ino.set_u64(I_CHANGE, self.now);
@@ -632,9 +660,6 @@ impl Op<'_> {
         }
         if !ino.is_file() {
             return Err(Error::unsupported("overwriting this kind of item"));
-        }
-        if ino.nchildren() > 1 {
-            return Err(Error::unsupported("overwriting an item with several names"));
         }
         let extents = self.new_data(len, data, progress)?;
         let own = ino.private_id();

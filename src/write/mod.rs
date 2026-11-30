@@ -10,6 +10,7 @@ pub(crate) mod files;
 pub(crate) mod freequeue;
 pub(crate) mod fs;
 pub(crate) mod hash;
+pub(crate) mod links;
 pub(crate) mod mount;
 pub(crate) mod omap;
 pub(crate) mod recs;
