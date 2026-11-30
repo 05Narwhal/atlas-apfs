@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 
 use super::btree::BlockIo;
 use super::checkpoint::{self, Checkpoint, Header, MapEntry, NewObject, Rings};
+use super::fs::{
+    Op, SB_ALLOC_COUNT, SB_BLOCKS_ALLOCED, SB_BLOCKS_FREED, SB_EXTREF_OID, SB_OMAP_OID, VolState,
+};
 use super::omap::OmapWriter;
 use super::spaceman::{BlockWrite, SpaceError, SpacemanWriter};
 use crate::bytes::{le_u32, le_u64};
@@ -104,17 +107,29 @@ pub(crate) struct ContainerWriter {
     omap: OmapWriter,
     tx: Option<Tx>,
     poisoned: bool,
+    /// Volumes changed in the open transaction (design §4.1).
+    vols: BTreeMap<u64, VolState>,
 }
 
 /// The services trees and the object map use, over the writer's parts.
-struct Io<'a> {
-    sm: &'a mut SpacemanWriter,
-    blocks: &'a Blocks,
+pub(crate) struct Io<'a> {
+    pub(crate) sm: &'a mut SpacemanWriter,
+    pub(crate) blocks: &'a Blocks,
     xid: u64,
     next_oid: &'a mut u64,
     touched: &'a mut bool,
     meta_blocks: &'a mut u64,
     staged: &'a BTreeMap<u64, StagedVolume>,
+    /// Blocks taken and given back for the volume being changed
+    /// (`apfs_fs_alloc_count` and the totals follow them).
+    pub(crate) delta: Option<&'a mut BlockDelta>,
+}
+
+/// What a volume took and gave back in the open transaction.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BlockDelta {
+    pub taken: u64,
+    pub given: u64,
 }
 
 impl BlockIo for Io<'_> {
@@ -137,12 +152,18 @@ impl BlockIo for Io<'_> {
             .map_err(|e| space_err(e, false))?;
         *self.touched = true;
         *self.meta_blocks += 1;
+        if let Some(d) = self.delta.as_deref_mut() {
+            d.taken += 1;
+        }
         e.first()
             .map(|x| x.paddr)
             .ok_or_else(|| corrupt("allocation returned nothing"))
     }
     fn free(&mut self, paddr: u64) -> Result<()> {
         *self.touched = true;
+        if let Some(d) = self.delta.as_deref_mut() {
+            d.given += 1;
+        }
         self.sm
             .free(self.blocks, paddr, 1)
             .map_err(|e| space_err(e, false))
@@ -255,6 +276,7 @@ impl ContainerWriter {
                 touched: &mut touched,
                 meta_blocks: &mut meta,
                 staged: &BTreeMap::new(),
+                delta: None,
             };
             OmapWriter::open(&mut io, omap_paddr)?
         };
@@ -270,6 +292,7 @@ impl ContainerWriter {
             omap,
             tx: None,
             poisoned: false,
+            vols: BTreeMap::new(),
         })
     }
 
@@ -340,6 +363,7 @@ impl ContainerWriter {
         self.tx
             .as_ref()
             .is_some_and(|t| t.touched || !t.volumes.is_empty())
+            || self.vols.values().any(VolState::is_dirty)
             || self.sm.is_dirty()
     }
 
@@ -374,6 +398,7 @@ impl ContainerWriter {
             touched: &mut tx.touched,
             meta_blocks: &mut tx.meta_blocks,
             staged: &tx.volumes,
+            delta: None,
         };
         let mapping = self.omap.lookup(&mut io, oid, xid)?.ok_or_else(|| {
             Error::Corrupt(Corruption::new(
@@ -398,6 +423,146 @@ impl ContainerWriter {
         Ok(())
     }
 
+    /// Runs `f` on the volume `oid` inside the open transaction (opened if
+    /// need be). An error after `f` changed a tree drops the whole
+    /// transaction (the container is read again from the disk): the changes
+    /// of earlier operations in it are lost with this one.
+    pub(crate) fn operate<R>(
+        &mut self,
+        oid: u64,
+        now: u64,
+        f: impl FnOnce(&mut Op<'_>) -> Result<R>,
+    ) -> Result<R> {
+        self.check_usable()?;
+        let xid = self.begin()?;
+        if !self.vols.contains_key(&oid) {
+            let sb = self.volume_superblock(oid)?;
+            let tx = self.tx.as_mut().ok_or_else(|| corrupt("no transaction"))?;
+            let mut io = Io {
+                sm: &mut self.sm,
+                blocks: &self.blocks,
+                xid,
+                next_oid: &mut self.next_oid,
+                touched: &mut tx.touched,
+                meta_blocks: &mut tx.meta_blocks,
+                staged: &tx.volumes,
+                delta: None,
+            };
+            let v = VolState::load(&mut io, oid, sb)?;
+            self.vols.insert(oid, v);
+        }
+        let tx = self.tx.as_mut().ok_or_else(|| corrupt("no transaction"))?;
+        let vol = self
+            .vols
+            .get_mut(&oid)
+            .ok_or_else(|| corrupt("volume state"))?;
+        let before = vol.mutations;
+        let mut delta = vol.delta;
+        let (result, mutations) = {
+            let mut op = Op {
+                io: Io {
+                    sm: &mut self.sm,
+                    blocks: &self.blocks,
+                    xid,
+                    next_oid: &mut self.next_oid,
+                    touched: &mut tx.touched,
+                    meta_blocks: &mut tx.meta_blocks,
+                    staged: &tx.volumes,
+                    delta: Some(&mut delta),
+                },
+                vol,
+                target: self.target.as_ref(),
+                now,
+            };
+            let r = f(&mut op);
+            (r, op.vol.mutations)
+        };
+        if let Some(v) = self.vols.get_mut(&oid) {
+            v.delta = delta;
+        }
+        match result {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                if mutations != before {
+                    // Half an operation is in memory: only the disk knows the
+                    // last good state.
+                    if let Err(e2) = self.abort() {
+                        self.poisoned = true;
+                        return Err(e2);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Writes each changed volume's trees, object map and superblock into
+    /// the transaction (before it is taken for the commit): the trees first
+    /// (they point nowhere new), the object map last (it holds every
+    /// mapping the trees made), then the superblock with the new roots and
+    /// counters. Returns the blocks to write.
+    fn prepare_volumes(&mut self) -> Result<Vec<BlockWrite>> {
+        let mut writes = Vec::new();
+        let oids: Vec<u64> = self
+            .vols
+            .iter()
+            .filter(|(_, v)| v.is_dirty())
+            .map(|(&o, _)| o)
+            .collect();
+        for oid in oids {
+            let xid = self.begin()?;
+            let mut vol = self
+                .vols
+                .remove(&oid)
+                .ok_or_else(|| corrupt("volume state"))?;
+            let tx = self.tx.as_mut().ok_or_else(|| corrupt("no transaction"))?;
+            let mut delta = vol.delta;
+            let flushed = {
+                let mut io = Io {
+                    sm: &mut self.sm,
+                    blocks: &self.blocks,
+                    xid,
+                    next_oid: &mut self.next_oid,
+                    touched: &mut tx.touched,
+                    meta_blocks: &mut tx.meta_blocks,
+                    staged: &tx.volumes,
+                    delta: Some(&mut delta),
+                };
+                (|| -> Result<Vec<BlockWrite>> {
+                    let mut w = vol.fs.flush(&io)?;
+                    w.extend(vol.extref.flush(&io)?);
+                    w.extend(vol.omap.flush(&mut io)?);
+                    Ok(w)
+                })()
+            };
+            vol.delta = delta;
+            writes.extend(flushed?);
+            // The superblock: roots and counters (the modification time and
+            // the other counters were set by the operations).
+            let alloc = le_u64(&vol.sb, SB_ALLOC_COUNT)
+                .unwrap_or(0)
+                .saturating_add(vol.delta.taken)
+                .saturating_sub(vol.delta.given);
+            vol.sb[SB_ALLOC_COUNT..SB_ALLOC_COUNT + 8].copy_from_slice(&alloc.to_le_bytes());
+            for (at, add) in [
+                (SB_BLOCKS_ALLOCED, vol.delta.taken),
+                (SB_BLOCKS_FREED, vol.delta.given),
+            ] {
+                let v = le_u64(&vol.sb, at).unwrap_or(0).saturating_add(add);
+                vol.sb[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            vol.sb[SB_OMAP_OID..SB_OMAP_OID + 8].copy_from_slice(&vol.omap.paddr().to_le_bytes());
+            vol.sb[SB_EXTREF_OID..SB_EXTREF_OID + 8]
+                .copy_from_slice(&vol.extref.root_id().to_le_bytes());
+            let sb = vol.sb.clone();
+            // The deltas are in the superblock now.
+            vol.delta = BlockDelta::default();
+            self.vols.insert(oid, vol);
+            self.edit_volume_superblock(oid, |b| b.copy_from_slice(&sb))?;
+        }
+        Ok(writes)
+    }
+
     /// Reads the volume superblock `oid` as the open transaction has it.
     pub(crate) fn volume_superblock(&mut self, oid: u64) -> Result<Vec<u8>> {
         self.check_usable()?;
@@ -415,6 +580,7 @@ impl ContainerWriter {
             touched: &mut touched,
             meta_blocks: &mut meta,
             staged: &BTreeMap::new(),
+            delta: None,
         };
         let m = self
             .omap
@@ -458,6 +624,7 @@ impl ContainerWriter {
     }
 
     fn commit_inner(&mut self) -> Result<u64> {
+        let volume_writes = self.prepare_volumes()?;
         let tx = self.tx.take().ok_or_else(|| corrupt("no transaction"))?;
         let xid = tx.xid;
         let mut touched = tx.touched;
@@ -467,7 +634,7 @@ impl ContainerWriter {
         // Step 2: every new object. Volume superblocks, then the container
         // object map (its flush allocates and frees), then the space manager
         // last (it sees every allocation).
-        let mut writes: Vec<BlockWrite> = Vec::new();
+        let mut writes: Vec<BlockWrite> = volume_writes;
         for v in tx.volumes.values() {
             let mut data = v.data.clone();
             data[16..24].copy_from_slice(&xid.to_le_bytes());
@@ -486,6 +653,7 @@ impl ContainerWriter {
                 touched: &mut touched,
                 meta_blocks: &mut meta,
                 staged: &tx.volumes,
+                delta: None,
             };
             self.omap.flush(&mut io)?
         };
@@ -578,6 +746,9 @@ impl ContainerWriter {
         let previous = std::mem::replace(&mut self.newest, built.checkpoint);
         self.fallback = Some(previous);
         self.omap.end_transaction();
+        for v in self.vols.values_mut() {
+            v.end_transaction();
+        }
         let _ = (touched, meta);
         Ok(xid)
     }
@@ -595,6 +766,7 @@ impl ContainerWriter {
             touched: &mut touched,
             meta_blocks: &mut meta,
             staged: &BTreeMap::new(),
+            delta: None,
         };
         self.omap.check(&mut io)
     }
