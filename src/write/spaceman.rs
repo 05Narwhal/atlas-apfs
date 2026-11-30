@@ -27,6 +27,7 @@ use super::freequeue::{self, EphObject};
 use crate::bytes::{le_u16, le_u32, le_u64};
 use crate::container::Blocks;
 use crate::object::{self, OBJ_PHYSICAL, TYPE_SPACEMAN, TYPE_SPACEMAN_CAB, TYPE_SPACEMAN_CIB};
+use atlas_fs_core::alloc::{BitOrder, Bitmap, SliceStore};
 use atlas_fs_core::error::Error;
 
 // Offsets in the space manager object (Apple File System Reference, `spaceman_phys_t`).
@@ -192,58 +193,73 @@ pub(crate) struct SpacemanWriter {
     tx_ip: BTreeSet<u64>,
 }
 
-// Bitmap helpers: bit `i` is `(bm[i / 8] >> (i % 8)) & 1`.
-fn bit(bm: &[u8], i: u64) -> bool {
-    bm.get((i / 8) as usize)
-        .is_some_and(|b| b >> (i % 8) & 1 == 1)
+// Bitmap helpers over the shared `atlas_fs_core::alloc::Bitmap`: bit `i` is
+// `(bm[i / 8] >> (i % 8)) & 1`, a set bit is a used block.
+fn shared(bm: &mut [u8]) -> Result<Bitmap<SliceStore<'_>>> {
+    let bits = bm.len() as u64 * 8;
+    Bitmap::new(SliceStore::new(bm), bits, BitOrder::Lsb).map_err(|_| SpaceError::Damaged("bitmap"))
 }
 
-fn set_bit(bm: &mut [u8], i: u64, on: bool) {
-    if let Some(b) = bm.get_mut((i / 8) as usize) {
-        if on {
-            *b |= 1 << (i % 8);
-        } else {
-            *b &= !(1 << (i % 8));
-        }
-    }
+fn bad_bitmap<T>(_: T) -> SpaceError {
+    SpaceError::Damaged("bitmap")
+}
+
+/// Whether block `i` is used. A bit past the bitmap is an error.
+fn is_used(bm: &mut [u8], i: u64) -> Result<bool> {
+    shared(bm)?.get(i).map_err(bad_bitmap)
+}
+
+/// Used blocks among `range`.
+fn used_in(bm: &mut [u8], range: std::ops::Range<u64>) -> Result<u64> {
+    shared(bm)?.count_set(range).map_err(bad_bitmap)
 }
 
 /// Set bits among the first `nbits`.
-fn popcount(bm: &[u8], nbits: u64) -> u64 {
-    let whole = (nbits / 8) as usize;
-    let mut n: u64 = bm
-        .iter()
-        .take(whole)
-        .map(|b| u64::from(b.count_ones()))
-        .sum();
-    let rest = nbits % 8;
-    if rest != 0
-        && let Some(b) = bm.get(whole)
-    {
-        n += u64::from((b & ((1u8 << rest) - 1)).count_ones());
+fn popcount(bm: &mut [u8], nbits: u64) -> Result<u64> {
+    used_in(bm, 0..nbits)
+}
+
+/// Marks `range` used or free.
+fn set_range(bm: &mut [u8], range: std::ops::Range<u64>, used: bool) -> Result<()> {
+    let mut b = shared(bm)?;
+    if used {
+        b.mark_used(range)
+    } else {
+        b.mark_free(range)
     }
-    n
+    .map_err(bad_bitmap)
+}
+
+/// The used blocks among the first `nbits`, in order.
+fn used_blocks(bm: &mut [u8], nbits: u64) -> Result<Vec<u64>> {
+    let mut b = shared(bm)?;
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < nbits {
+        let Some(s) = b.find(at..nbits, true).map_err(bad_bitmap)? else {
+            break;
+        };
+        out.push(s);
+        at = s + 1;
+    }
+    Ok(out)
 }
 
 /// The next run of clear bits at or after `from` among the first `nbits`:
 /// `(start, length)`.
-fn next_zero_run(bm: &[u8], nbits: u64, from: u64) -> Option<(u64, u64)> {
-    let mut i = from;
-    while i < nbits {
-        if i.is_multiple_of(8) && bm.get((i / 8) as usize) == Some(&0xFF) {
-            i += 8;
-            continue;
-        }
-        if !bit(bm, i) {
-            let start = i;
-            while i < nbits && !bit(bm, i) {
-                i += 1;
-            }
-            return Some((start, i.min(nbits) - start));
-        }
-        i += 1;
+fn next_zero_run(bm: &mut [u8], nbits: u64, from: u64) -> Result<Option<(u64, u64)>> {
+    if from >= nbits {
+        return Ok(None);
     }
-    None
+    let mut b = shared(bm)?;
+    let Some(start) = b.find(from..nbits, false).map_err(bad_bitmap)? else {
+        return Ok(None);
+    };
+    let end = b
+        .find(start..nbits, true)
+        .map_err(bad_bitmap)?
+        .unwrap_or(nbits);
+    Ok(Some((start, end - start)))
 }
 
 fn block_field(raw: &[u8], at: usize) -> Result<u64> {
@@ -444,10 +460,10 @@ impl SpacemanWriter {
                 continue;
             }
             ip_used.push(c.bitmap_addr);
-            let bm = blocks
+            let mut bm = blocks
                 .block(c.bitmap_addr)
                 .map_err(|_| SpaceError::Damaged("chunk bitmap"))?;
-            if popcount(&bm, u64::from(c.blocks)) != u64::from(c.blocks - c.free) {
+            if popcount(&mut bm, u64::from(c.blocks))? != u64::from(c.blocks - c.free) {
                 return Err(SpaceError::Damaged("bitmap and free count differ"));
             }
         }
@@ -483,7 +499,7 @@ impl SpacemanWriter {
                 .map_err(|_| SpaceError::Damaged("pool bitmap"))?;
         }
         for &a in &ip_used {
-            if !ip_in_pool(a) || !bit(&ip_bitmap, a - ip_base) {
+            if !ip_in_pool(a) || !is_used(&mut ip_bitmap, a - ip_base)? {
                 return Err(SpaceError::Damaged(
                     "a space manager block is outside the pool",
                 ));
@@ -614,20 +630,16 @@ impl SpacemanWriter {
         let mut main_used = vec![0u64; (self.block_count as usize).div_ceil(64)];
         for ci in 0..self.chunks.len() {
             let (first, n) = (self.chunks[ci].first, u64::from(self.chunks[ci].blocks));
-            let bm = self.bitmap(blocks, ci)?.clone();
-            for b in 0..n {
-                if bit(&bm, b) {
-                    let at = first + b;
-                    main_used[(at / 64) as usize] |= 1 << (at % 64);
-                }
+            for b in used_blocks(self.bitmap(blocks, ci)?, n)? {
+                let at = first + b;
+                main_used[(at / 64) as usize] |= 1 << (at % 64);
             }
         }
-        let mut pool_used = Vec::new();
-        for b in 0..self.ip_count {
-            if bit(&self.ip_bitmap, b) {
-                pool_used.push(self.ip_base + b);
-            }
-        }
+        let ip_base = self.ip_base;
+        let pool_used: Vec<u64> = used_blocks(&mut self.ip_bitmap, self.ip_count)?
+            .into_iter()
+            .map(|b| ip_base + b)
+            .collect();
         let mut structure: Vec<u64> = self
             .chunks
             .iter()
@@ -653,8 +665,8 @@ impl SpacemanWriter {
     }
 
     /// Free blocks in the internal pool.
-    pub fn pool_free(&self) -> u64 {
-        self.ip_count - popcount(&self.ip_bitmap, self.ip_count)
+    pub fn pool_free(&mut self) -> Result<u64> {
+        Ok(self.ip_count - popcount(&mut self.ip_bitmap, self.ip_count)?)
     }
 
     /// Blocks queued to be freed, main device and pool.
@@ -710,16 +722,17 @@ impl SpacemanWriter {
             };
             let upto = end.min(first + cblocks);
             let bm = self.bitmap(blocks, ci)?;
-            for b in at..upto {
-                if bit(bm, b - first) == used {
-                    return Err(SpaceError::Damaged(if used {
-                        "allocating a block that is in use"
-                    } else {
-                        "freeing a block that is free"
-                    }));
-                }
-                set_bit(bm, b - first, used);
+            // Every block of the piece is in the opposite state, or nothing changes.
+            let range = at - first..upto - first;
+            let already = used_in(bm, range.clone())?;
+            if (used && already != 0) || (!used && already != upto - at) {
+                return Err(SpaceError::Damaged(if used {
+                    "allocating a block that is in use"
+                } else {
+                    "freeing a block that is free"
+                }));
             }
+            set_range(bm, range, used)?;
             let n = (upto - at) as u32;
             let c = &mut self.chunks[ci];
             c.free = if used { c.free - n } else { c.free + n };
@@ -778,7 +791,7 @@ impl SpacemanWriter {
                 .first;
             let upto = hi.min(first + u64::from(self.chunks[ci].blocks));
             let bm = self.bitmap(blocks, ci)?;
-            if (at..upto).any(|b| !bit(bm, b - first)) {
+            if used_in(bm, at - first..upto - first)? != upto - at {
                 return Err(SpaceError::Damaged("freeing a block that is free"));
             }
             at = upto;
@@ -824,7 +837,7 @@ impl SpacemanWriter {
             let mut at = from;
             loop {
                 let bm = self.bitmap(blocks, ci)?;
-                let Some((s, len)) = next_zero_run(bm, cblocks, at) else {
+                let Some((s, len)) = next_zero_run(bm, cblocks, at)? else {
                     break;
                 };
                 at = s + len;
@@ -848,7 +861,7 @@ impl SpacemanWriter {
             let mut at = 0;
             loop {
                 let bm = self.bitmap(blocks, ci)?;
-                let Some((s, len)) = next_zero_run(bm, cblocks, at) else {
+                let Some((s, len)) = next_zero_run(bm, cblocks, at)? else {
                     break;
                 };
                 runs.extend(self.pieces(first + s, len));
@@ -988,11 +1001,10 @@ impl SpacemanWriter {
             .filter(|e| e.xid <= oldest_fallback_xid)
             .copied()
             .collect();
-        if ip_due
-            .iter()
-            .any(|e| !bit(&self.ip_bitmap, e.paddr - self.ip_base))
-        {
-            return Err(SpaceError::Damaged("releasing a pool block that is free"));
+        for e in &ip_due {
+            if !is_used(&mut self.ip_bitmap, e.paddr - self.ip_base)? {
+                return Err(SpaceError::Damaged("releasing a pool block that is free"));
+            }
         }
         for e in &due {
             self.main_queue.remove(&e.paddr);
@@ -1000,16 +1012,17 @@ impl SpacemanWriter {
         }
         self.ip_queue.retain(|e| e.xid > oldest_fallback_xid);
         for e in &ip_due {
-            set_bit(&mut self.ip_bitmap, e.paddr - self.ip_base, false);
+            let at = e.paddr - self.ip_base;
+            set_range(&mut self.ip_bitmap, at..at + 1, false)?;
         }
         Ok(())
     }
 
     /// One block of the internal pool.
     pub fn alloc_ip(&mut self) -> Result<u64> {
-        let (s, _) = next_zero_run(&self.ip_bitmap, self.ip_count, 0)
+        let (s, _) = next_zero_run(&mut self.ip_bitmap, self.ip_count, 0)?
             .ok_or_else(|| no_space(1, 0, "internal pool full"))?;
-        set_bit(&mut self.ip_bitmap, s, true);
+        set_range(&mut self.ip_bitmap, s..s + 1, true)?;
         self.tx_ip.insert(self.ip_base + s);
         Ok(self.ip_base + s)
     }
@@ -1019,13 +1032,14 @@ impl SpacemanWriter {
         if paddr < self.ip_base || paddr - self.ip_base >= self.ip_count {
             return Err(SpaceError::Damaged("pool block"));
         }
-        if !bit(&self.ip_bitmap, paddr - self.ip_base)
+        if !is_used(&mut self.ip_bitmap, paddr - self.ip_base)?
             || self.ip_queue.iter().any(|e| e.paddr == paddr)
         {
             return Err(SpaceError::Damaged("freeing a pool block that is free"));
         }
         if self.tx_ip.remove(&paddr) {
-            set_bit(&mut self.ip_bitmap, paddr - self.ip_base, false);
+            let at = paddr - self.ip_base;
+            set_range(&mut self.ip_bitmap, at..at + 1, false)?;
         } else {
             self.ip_queue.push(FreeEntry {
                 xid: self.xid,
@@ -1152,8 +1166,9 @@ impl SpacemanWriter {
             cibs.iter().map(|&i| i / self.per_cab).collect()
         };
         let need = (dirty.len() + cibs.len() + cabs.len()) as u64;
-        if need > self.pool_free() || self.ip_head == RING_END {
-            return Err(no_space(need, self.pool_free(), "internal pool full"));
+        let pool_free = self.pool_free()?;
+        if need > pool_free || self.ip_head == RING_END {
+            return Err(no_space(need, pool_free, "internal pool full"));
         }
         // The queue trees must hold what this commit queues (the old home of
         // every block it moves): a dry run with those exact entries, before

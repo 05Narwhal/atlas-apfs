@@ -17,6 +17,10 @@ const BS: usize = 4096;
 const BPC: u64 = 32768;
 const IP_BM_BASE: u64 = 8;
 const IP_BASE: u64 = 24;
+/// Sets or clears one bit of a test bitmap.
+fn set_bit(bm: &mut [u8], i: u64, on: bool) {
+    set_range(bm, i..i + 1, on).unwrap();
+}
 
 /// A sparse block source: blocks never written read as zeros.
 struct Sparse {
@@ -648,7 +652,7 @@ fn real_mkapfs_images_load_and_re_emit() {
         let m = c.ephemeral(c.superblock.spaceman_oid).unwrap();
         let mut raw = vec![0u8; m.size as usize];
         c.blocks.read(m.paddr, &mut raw).unwrap();
-        let sm = SpacemanWriter::load(raw.clone(), &c.blocks)
+        let mut sm = SpacemanWriter::load(raw.clone(), &c.blocks)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert_eq!(sm.emit(None), raw, "{name}");
         for (i, &a) in sm.cib_addrs.iter().enumerate() {
@@ -662,7 +666,7 @@ fn real_mkapfs_images_load_and_re_emit() {
             "{name}: {} chunks, {} free, pool {} free",
             sm.chunks.len(),
             sm.free_count(),
-            sm.pool_free()
+            sm.pool_free().unwrap()
         );
     }
 }
