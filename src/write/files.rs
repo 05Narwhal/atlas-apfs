@@ -37,10 +37,19 @@ const METADATA_HEADROOM: u64 = 64;
 /// Bytes read and written at a time.
 const CHUNK_BYTES: usize = 2 << 20;
 
+// Test switch: free ranges without a live record (the rule this writer must not follow).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FREE_UNCOVERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 /// A block is shared at most this many times (far below `i32::MAX`).
 const MAX_REFCNT: i32 = 1 << 24;
 /// Extent reference kinds (`APFS_KIND_*`).
 const KIND_NEW: u64 = 1;
+/// A change to blocks a snapshot holds (the count is a delta).
+const KIND_UPDATE: u64 = 2;
+/// `OWNING_OBJ_ID_INVALID` (~0): the owner of a record that only counts.
+const OWNING_OBJ_ID_INVALID: u64 = u64::MAX;
 /// The extent type of a physical extent record's key.
 const T_EXTENT: u8 = 2;
 const INODE_HAS_UNCOMPRESSED_SIZE: u64 = 0x0004_0000;
@@ -163,68 +172,30 @@ impl Op<'_> {
         self.extref_put(&r.key(), &r.value(), PutMode::Insert)
     }
 
-    /// One reference to `[paddr, paddr + blocks)` goes away: the covering
-    /// records are lowered (split where a record is only partly covered);
-    /// a range whose count reaches 0 is removed and its blocks given back.
-    /// A range with no record in the live tree belongs to a snapshot
-    /// (design §7.3): nothing is freed.
+    /// One reference to `[paddr, paddr + blocks)` goes away (design §7.1).
+    /// See [`Self::extref_adjust`].
     pub(crate) fn extref_release(&mut self, paddr: u64, blocks: u64) -> Result<()> {
-        let mut at = paddr;
-        let end = paddr
-            .checked_add(blocks)
-            .ok_or_else(|| bad("extent range"))?;
-        while at < end {
-            let Some(rec) = self.extref_last_le(at)?.filter(|r| r.end() > at) else {
-                // Not covered here: skip to the next record, or the end.
-                at = self.extref_next_start(at)?.map_or(end, |n| n.min(end));
-                if at == paddr {
-                    break;
-                }
-                continue;
-            };
-            if rec.refcnt <= 0 || rec.len == 0 {
-                return Err(bad("extent reference count"));
-            }
-            let cut_end = rec.end().min(end);
-            self.extref_remove(rec.start)?;
-            let piece = |start: u64, end: u64, refcnt: i32| ExtRef {
-                start,
-                len: end - start,
-                refcnt,
-                ..rec
-            };
-            let mut pieces = Vec::with_capacity(3);
-            if rec.start < at {
-                pieces.push(piece(rec.start, at, rec.refcnt));
-            }
-            if rec.refcnt > 1 {
-                pieces.push(piece(at, cut_end, rec.refcnt - 1));
-            } else {
-                self.io.give_blocks(at, cut_end - at)?;
-            }
-            if cut_end < rec.end() {
-                pieces.push(piece(cut_end, rec.end(), rec.refcnt));
-            }
-            for p in pieces {
-                self.extref_put(&p.key(), &p.value(), PutMode::Insert)?;
-            }
-            at = cut_end;
-        }
-        Ok(())
+        self.extref_adjust(paddr, blocks, -1)
     }
 
-    /// True when the live extent reference tree has a record for every block
-    /// of `[paddr, paddr + blocks)`. A range born before the newest snapshot
-    /// has none (design §7.3): its references live in the snapshot's tree.
-    pub(crate) fn extref_covers(&mut self, paddr: u64, blocks: u64) -> Result<bool> {
+    /// One more reference to `[paddr, paddr + blocks)` (a clone shares the
+    /// blocks). See [`Self::extref_adjust`].
+    pub(crate) fn extref_retain(&mut self, paddr: u64, blocks: u64) -> Result<()> {
+        self.extref_adjust(paddr, blocks, 1)
+    }
+
+    /// Checks, before any change, that sharing `[paddr, paddr + blocks)` once
+    /// more stays inside what the records can count.
+    pub(crate) fn extref_check_share(&mut self, paddr: u64, blocks: u64) -> Result<()> {
         let end = paddr
             .checked_add(blocks)
+            .filter(|&e| e <= self.io.blocks.block_count)
             .ok_or_else(|| bad("extent range"))?;
         let mut at = paddr;
         while at < end {
             match self.extref_last_le(at)?.filter(|r| r.end() > at) {
                 Some(r) => {
-                    if r.refcnt <= 0 || r.len == 0 {
+                    if r.refcnt == 0 || r.len == 0 || (r.kind == KIND_NEW && r.refcnt < 0) {
                         return Err(bad("extent reference count"));
                     }
                     if r.refcnt >= MAX_REFCNT {
@@ -232,31 +203,57 @@ impl Op<'_> {
                     }
                     at = r.end();
                 }
-                None => return Ok(false),
+                // No live record: a snapshot holds the range (see `extref_adjust`).
+                None => at = self.extref_next_start(at)?.map_or(end, |n| n.min(end)),
             }
         }
-        Ok(true)
+        Ok(())
     }
 
-    /// One more reference to `[paddr, paddr + blocks)` (a clone shares the
-    /// blocks): the covering records are raised, split where a record is only
-    /// partly covered. Every block must have a live record
-    /// ([`Self::extref_covers`]); a range without one is not made up here,
-    /// because the first release would then free blocks a snapshot reaches.
-    pub(crate) fn extref_retain(&mut self, paddr: u64, blocks: u64) -> Result<()> {
+    /// Changes the reference count of `[paddr, paddr + blocks)` by `delta`
+    /// (+1 or -1), splitting records where only part is covered.
+    ///
+    /// - A range with a record of kind NEW (born after the newest snapshot, or
+    ///   on a volume without snapshots): its count changes; at 0 the range is
+    ///   removed and its blocks are given back.
+    /// - A range with **no** record belongs to a snapshot (its references are
+    ///   in the snapshot's own tree). The change is recorded as a record of
+    ///   kind UPDATE with the owner `OWNING_OBJ_ID_INVALID` and the *delta* as
+    ///   its count (measured with `apfsck`, design "Changes during build",
+    ///   A6: without it a removed or replaced file is "bad reference count").
+    ///   Nothing is freed: the snapshot still reaches the blocks.
+    /// - A range with an UPDATE record: its delta moves; at 0 the record goes.
+    fn extref_adjust(&mut self, paddr: u64, blocks: u64, delta: i32) -> Result<()> {
         let end = paddr
             .checked_add(blocks)
+            .filter(|&e| e <= self.io.blocks.block_count)
             .ok_or_else(|| bad("extent range"))?;
         let mut at = paddr;
         while at < end {
-            let rec = self
-                .extref_last_le(at)?
-                .filter(|r| r.end() > at)
-                .ok_or_else(|| bad("a shared extent without a reference record"))?;
-            if rec.refcnt <= 0 || rec.len == 0 {
+            let Some(rec) = self.extref_last_le(at)?.filter(|r| r.end() > at) else {
+                let next = self.extref_next_start(at)?.map_or(end, |n| n.min(end));
+                #[cfg(test)]
+                if FREE_UNCOVERED.with(std::cell::Cell::get) && delta < 0 {
+                    // The wrong rule, for the tests that prove the checkers notice it.
+                    self.io.give_blocks(at, next - at)?;
+                    at = next;
+                    continue;
+                }
+                let r = ExtRef {
+                    start: at,
+                    len: next - at,
+                    kind: KIND_UPDATE,
+                    owner: OWNING_OBJ_ID_INVALID,
+                    refcnt: delta,
+                };
+                self.extref_put(&r.key(), &r.value(), PutMode::Insert)?;
+                at = next;
+                continue;
+            };
+            if rec.refcnt == 0 || rec.len == 0 || (rec.kind == KIND_NEW && rec.refcnt < 0) {
                 return Err(bad("extent reference count"));
             }
-            if rec.refcnt >= MAX_REFCNT {
+            if delta > 0 && rec.refcnt >= MAX_REFCNT {
                 return Err(Error::unsupported("sharing a block this many times"));
             }
             let cut_end = rec.end().min(end);
@@ -271,7 +268,12 @@ impl Op<'_> {
             if rec.start < at {
                 pieces.push(piece(rec.start, at, rec.refcnt));
             }
-            pieces.push(piece(at, cut_end, rec.refcnt + 1));
+            let now = rec.refcnt + delta;
+            if now != 0 {
+                pieces.push(piece(at, cut_end, now));
+            } else if rec.kind == KIND_NEW {
+                self.io.give_blocks(at, cut_end - at)?;
+            }
             if cut_end < rec.end() {
                 pieces.push(piece(cut_end, rec.end(), rec.refcnt));
             }

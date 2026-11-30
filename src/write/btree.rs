@@ -252,6 +252,12 @@ impl TreeWriter {
         Ok(w)
     }
 
+    /// The tree's own flags (`btree_info_t.bt_flags`).
+    #[cfg(test)]
+    pub fn tree_flags(&self) -> u32 {
+        self.info.flags
+    }
+
     /// The root's id: a block address (physical) or an object id (virtual).
     pub fn root_id(&self) -> u64 {
         self.root

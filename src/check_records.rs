@@ -309,9 +309,6 @@ pub(crate) fn check_records(
     }
 
     // Extent references against the extents that use them.
-    if snapshots {
-        return;
-    }
     for (sid_owner, sid) in xattr_streams {
         if !streams.contains_key(&sid) {
             err(format!(
@@ -329,6 +326,19 @@ pub(crate) fn check_records(
     }
     let mut covered_by_records = 0u64;
     for r in &recs {
+        if r.kind != 1 {
+            // A change to blocks a snapshot holds: its count is a delta that
+            // only the snapshot's own records can be compared with, which
+            // `apfsck` does; here its shape.
+            if !snapshots || r.kind != 2 || r.owner != u64::MAX || r.refcnt == 0 || r.len == 0 {
+                err(format!(
+                    "extent reference {}..{}: an update record that is not one",
+                    r.start,
+                    r.end()
+                ));
+            }
+            continue;
+        }
         covered_by_records += r.len;
         let mut at = r.start;
         for &(s, e, n) in cover.iter().skip_while(|c| c.1 <= r.start) {
@@ -362,7 +372,8 @@ pub(crate) fn check_records(
         }
     }
     let used: u64 = cover.iter().map(|c| c.1 - c.0).sum();
-    if used != covered_by_records {
+    // With snapshots the blocks born before the newest one have no NEW record.
+    if !snapshots && used != covered_by_records {
         err(format!(
             "file extents cover {used} blocks, the extent references {covered_by_records}"
         ));

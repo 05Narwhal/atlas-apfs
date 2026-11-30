@@ -978,6 +978,68 @@ mod crash_cuts {
         );
     }
 
+    /// A snapshot of the base state.
+    fn snapshot_state(w: &mut ContainerWriter) -> Vec<NodeId> {
+        let ids = base_state(w);
+        w.operate(1026, NOW, |op| op.take_snapshot("s")).unwrap();
+        w.commit(false).unwrap();
+        ids
+    }
+
+    fn snapshot_cases(apfsck: bool) {
+        let tag = |t: &'static str| apfsck.then_some(t);
+        cuts_with(
+            snapshot_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| op.remove(ids[1])).unwrap();
+            },
+            tag("snap-remove"),
+        );
+        cuts_with(
+            snapshot_state,
+            |w, ids| {
+                w.operate(1026, NOW, |op| op.clone_file(ids[1], NodeId(ROOT_ID), "c"))
+                    .unwrap();
+            },
+            tag("snap-clone"),
+        );
+        cuts_with(
+            snapshot_state,
+            |w, ids| {
+                let d = pattern(33_000, 4);
+                w.operate(1026, NOW, |op| {
+                    op.overwrite(
+                        ids[1],
+                        &mut &d[..],
+                        d.len() as u64,
+                        &NewTimes::default(),
+                        &mut |_| ControlFlow::Continue(()),
+                    )
+                })
+                .unwrap();
+            },
+            tag("snap-overwrite"),
+        );
+        cuts_with(
+            snapshot_state,
+            |w, ids| {
+                put(w, ids[0], "new", &pattern(70_000, 9)).unwrap();
+            },
+            tag("snap-create"),
+        );
+    }
+
+    #[test]
+    fn changes_on_a_volume_with_a_snapshot() {
+        snapshot_cases(false);
+    }
+
+    #[test]
+    #[ignore = "needs apfsck in WSL"]
+    fn real_changes_on_a_volume_with_a_snapshot_pass_apfsck_at_every_cut() {
+        snapshot_cases(true);
+    }
+
     #[test]
     fn cloning_and_changing_clones() {
         clone_cases(false);

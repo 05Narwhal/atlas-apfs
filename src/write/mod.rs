@@ -16,6 +16,8 @@ pub(crate) mod links;
 pub(crate) mod mount;
 pub(crate) mod omap;
 pub(crate) mod recs;
+#[cfg(test)]
+pub(crate) mod snapshot;
 pub(crate) mod spaceman;
 pub(crate) mod sparse;
 #[cfg(test)]

@@ -39,6 +39,8 @@ const SUBTYPE_EXTENTREF: u16 = 0xF;
 const SUBTYPE_FSTREE: u16 = 0xE;
 /// Subtype of a snapshot metadata tree's nodes.
 const SUBTYPE_SNAPMETA: u16 = 0x10;
+/// Subtype of an object map's snapshot tree.
+const SUBTYPE_OMAP_SNAPSHOT: u16 = 0x13;
 /// Subtype of an object map tree's nodes.
 const SUBTYPE_OMAP: u16 = 0xB;
 const TYPE_MASK_60: u64 = (1 << 60) - 1;
@@ -410,7 +412,51 @@ fn omap_tree(c: &mut Check<'_>, what: &'static str, paddr: u64) -> Option<Vec<(V
         &|a, b| pair(a).cmp(&pair(b)),
         true,
     );
+    // The tree of snapshots: its nodes are the map's.
+    let snaps = le_u64(&phys, 56).unwrap_or(0);
+    if snaps != 0 {
+        c.tree(
+            "object map snapshot tree",
+            snaps,
+            snaps,
+            Layout::Fixed { key: 8, value: 16 },
+            SUBTYPE_OMAP_SNAPSHOT,
+            None,
+            &|a, b| le_u64(a, 0).cmp(&le_u64(b, 0)),
+            true,
+        );
+    }
     Some(w.records)
+}
+
+/// Walks an extent reference tree and reaches the blocks its records name.
+fn walk_extref(c: &mut Check<'_>, root: u64) -> Leaves {
+    let w = c.tree(
+        "extent reference tree",
+        root,
+        root,
+        Layout::Variable,
+        SUBTYPE_EXTENTREF,
+        None,
+        &|a, b| {
+            (le_u64(a, 0).unwrap_or(0) & TYPE_MASK_60)
+                .cmp(&(le_u64(b, 0).unwrap_or(0) & TYPE_MASK_60))
+        },
+        true,
+    );
+    for (k, v) in &w.records {
+        // Only the extents born in this tree's interval (kind NEW): an UPDATE
+        // record counts references to blocks an older tree reached.
+        if le_u64(k, 0).unwrap_or(0) >> 60 == 2 && le_u64(v, 0).unwrap_or(0) >> 60 == 1 {
+            let start = le_u64(k, 0).unwrap_or(0) & TYPE_MASK_60;
+            c.reach(
+                "data extent",
+                start,
+                le_u64(v, 0).unwrap_or(0) & TYPE_MASK_60,
+            );
+        }
+    }
+    w.records
 }
 
 fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
@@ -461,33 +507,12 @@ fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
     }
     let extref = le_u64(&sb, 144).unwrap_or(0);
     if extref != 0 {
-        let w = c.tree(
-            "extent reference tree",
-            extref,
-            extref,
-            Layout::Variable,
-            SUBTYPE_EXTENTREF,
-            None,
-            &|a, b| {
-                (le_u64(a, 0).unwrap_or(0) & TYPE_MASK_60)
-                    .cmp(&(le_u64(b, 0).unwrap_or(0) & TYPE_MASK_60))
-            },
-            true,
-        );
-        extref_records = w.records.clone();
-        for (k, v) in &w.records {
-            if le_u64(k, 0).unwrap_or(0) >> 60 == 2 {
-                let start = le_u64(k, 0).unwrap_or(0) & TYPE_MASK_60;
-                c.reach(
-                    "data extent",
-                    start,
-                    le_u64(v, 0).unwrap_or(0) & TYPE_MASK_60,
-                );
-            }
-        }
+        extref_records = walk_extref(c, extref);
     }
     let mut snapshots = false;
     let snap = le_u64(&sb, 152).unwrap_or(0);
+    let mut listed = 0u64;
+    let mut newest = 0u64;
     if snap != 0 {
         let w = c.tree(
             "snapshot metadata tree",
@@ -499,15 +524,64 @@ fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
             &|a, b| {
                 (le_u64(a, 0).unwrap_or(0) & TYPE_MASK_60)
                     .cmp(&(le_u64(b, 0).unwrap_or(0) & TYPE_MASK_60))
+                    .then_with(|| a.get(8..).cmp(&b.get(8..)))
             },
             true,
         );
-        if !w.records.is_empty() {
+        for (k, v) in &w.records {
+            // Only the snapshot records (type 1); the name records (type 11)
+            // point back at them.
+            if le_u64(k, 0).unwrap_or(0) >> 60 != 1 {
+                continue;
+            }
             snapshots = true;
-            c.err(
-                "the volume has snapshots: the blocks they alone reach are not accounted (A6)"
-                    .into(),
-            );
+            listed += 1;
+            let sxid = le_u64(k, 0).unwrap_or(0) & TYPE_MASK_60;
+            newest = newest.max(sxid);
+            if sxid > xid {
+                c.err(format!(
+                    "snapshot {sxid} is newer than its checkpoint {xid}"
+                ));
+            }
+            // Its own extent reference tree: the blocks only it reaches.
+            let tree = le_u64(v, 0).unwrap_or(0);
+            if tree == 0 {
+                c.err(format!("snapshot {sxid} has no extent reference tree"));
+            } else {
+                walk_extref(c, tree);
+            }
+            // And its copy of the volume superblock.
+            let sblock = le_u64(v, 8).unwrap_or(0);
+            match c.blocks.block(sblock) {
+                Ok(b) => {
+                    match object::verify(&b, sblock, "snapshot superblock", &[TYPE_FS], None) {
+                        Ok(h) if h.xid == sxid => c.reach("snapshot superblock", sblock, 1),
+                        Ok(h) => c.err(format!(
+                            "snapshot {sxid}: its superblock is from transaction {}",
+                            h.xid
+                        )),
+                        Err(e) => c.err(format!("snapshot {sxid}: {e}")),
+                    }
+                }
+                Err(e) => c.err(format!("snapshot {sxid}: {e}")),
+            }
+        }
+    }
+    let said = le_u64(&sb, 216).unwrap_or(0);
+    if said != listed {
+        c.err(format!(
+            "volume {oid}: it says {said} snapshots, the metadata tree lists {listed}"
+        ));
+    }
+    if let Ok(phys) = c.blocks.block(omap_paddr) {
+        let (count, recent) = (
+            u64::from(le_u32(&phys, 36).unwrap_or(0)),
+            le_u64(&phys, 64).unwrap_or(0),
+        );
+        if count != listed || recent != newest {
+            c.err(format!(
+                "volume {oid}: its object map counts {count} snapshots, the newest at {recent};                  the metadata tree lists {listed}, the newest at {newest}"
+            ));
         }
     }
     if let Some(fs) = fs_records {

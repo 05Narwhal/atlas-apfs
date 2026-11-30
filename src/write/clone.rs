@@ -10,8 +10,8 @@
 //! file later lowers the counts and frees only blocks nobody else uses.
 //!
 //! Order as in `files.rs`: everything that can fail comes first (names,
-//! reading the source's records, the check that every shared block has a live
-//! reference record), the changes last.
+//! reading the source's records, the check that the counts can take one more
+//! reference), the changes last.
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::cast_possible_truncation,
@@ -67,16 +67,14 @@ impl Op<'_> {
         Ok(out)
     }
 
-    /// Checks that every block `records` map has a live reference record.
+    /// Checks, before any change, that every extent `records` map can be shared once more.
     fn check_shareable(&mut self, records: &Records) -> Result<()> {
         let bs = u64::from(self.io.blocks.block_size);
         for (_, v) in records {
             let len = le_u64(v, 0).unwrap_or(0) & FEXT_LEN_MASK;
             let paddr = le_u64(v, 8).unwrap_or(0);
-            if paddr != 0 && !self.extref_covers(paddr, len / bs)? {
-                return Err(Error::unsupported(
-                    "cloning a file whose data a snapshot holds",
-                ));
+            if paddr != 0 {
+                self.extref_check_share(paddr, len / bs)?;
             }
         }
         Ok(())

@@ -278,10 +278,8 @@ fn the_flags_say_who_was_cloned() {
 }
 
 #[test]
-fn an_extent_record_without_a_reference_is_refused() {
-    // A file whose extent record points where no reference record is (damage,
-    // or data a snapshot holds) is not cloned: the first release of the clone
-    // would free blocks someone else reaches.
+fn an_extent_record_outside_the_container_is_refused() {
+    // Damage: the extent record points past the end of the container.
     let (_t, mut w, _d, a) = setup();
     w.operate(1026, NOW, |op| {
         let own = op.need_inode(a.0)?.private_id();
@@ -291,10 +289,7 @@ fn an_extent_record_without_a_reference_is_refused() {
         op.fs_put(&k, &v, PutMode::Replace)
     })
     .unwrap();
-    assert!(matches!(
-        clone_of(&mut w, a, NodeId(ROOT_ID), "c"),
-        Err(Error::Unsupported(_))
-    ));
+    assert!(clone_of(&mut w, a, NodeId(ROOT_ID), "c").is_err());
 }
 
 /// Rule 5: a clone of a file with 4,096 file extent records, timed against

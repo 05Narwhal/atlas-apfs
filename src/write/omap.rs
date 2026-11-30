@@ -88,6 +88,8 @@ pub(crate) struct OmapWriter {
     stored_tree: u64,
     tree: TreeWriter,
     newest_snap: u64,
+    /// The `omap_phys_t` changed beside the tree (a snapshot was recorded).
+    phys_dirty: bool,
     phys_fresh: bool,
     block_size: u32,
 }
@@ -146,6 +148,7 @@ impl OmapWriter {
             stored_tree: tree_oid,
             tree,
             newest_snap,
+            phys_dirty: false,
             phys_fresh: false,
             block_size,
         })
@@ -176,6 +179,7 @@ impl OmapWriter {
             stored_tree: 0,
             tree,
             newest_snap,
+            phys_dirty: false,
             phys_fresh: true,
             block_size,
         };
@@ -196,6 +200,25 @@ impl OmapWriter {
     /// The newest snapshot's xid (`om_most_recent_snap`); 0 for none.
     pub fn newest_snapshot(&self) -> u64 {
         self.newest_snap
+    }
+
+    /// `om_snapshot_tree_oid`: the tree of snapshots, 0 for none.
+    #[cfg(test)]
+    pub fn snapshot_tree_oid(&self) -> u64 {
+        le_u64(&self.phys, 56).unwrap_or(0)
+    }
+
+    /// Records a snapshot taken at `xid` whose entry is in the snapshot tree
+    /// `tree_oid` (a test fixture: the writer never creates snapshots).
+    #[cfg(test)]
+    pub fn record_snapshot(&mut self, tree_oid: u64, xid: u64) {
+        let count = self.snapshot_count() + 1;
+        self.phys[OM_SNAP_COUNT..OM_SNAP_COUNT + 4].copy_from_slice(&count.to_le_bytes());
+        self.phys[44..48].copy_from_slice(&(u32::from(TYPE_BTREE) | OBJ_PHYSICAL).to_le_bytes());
+        self.phys[56..64].copy_from_slice(&tree_oid.to_le_bytes());
+        self.phys[OM_MOST_RECENT_SNAP..OM_MOST_RECENT_SNAP + 8].copy_from_slice(&xid.to_le_bytes());
+        self.newest_snap = xid;
+        self.phys_dirty = true;
     }
 
     /// Snapshots the map knows (`om_snap_count`).
@@ -346,7 +369,7 @@ impl OmapWriter {
 
     /// True when a flush would write something.
     pub fn is_dirty(&self) -> bool {
-        self.tree.is_dirty() || self.tree.root_id() != self.stored_tree
+        self.tree.is_dirty() || self.tree.root_id() != self.stored_tree || self.phys_dirty
     }
 
     /// The blocks of the changed tree nodes, leaves first, then the object
@@ -356,7 +379,7 @@ impl OmapWriter {
     pub fn flush(&mut self, io: &mut dyn BlockIo) -> Result<Vec<BlockWrite>> {
         let mut out = self.tree.flush(&*io)?;
         let root = self.tree.root_id();
-        if root != self.stored_tree {
+        if root != self.stored_tree || self.phys_dirty {
             if !self.phys_fresh {
                 let new = io.alloc()?;
                 io.free(self.paddr)?;
@@ -372,6 +395,7 @@ impl OmapWriter {
                 data: block,
             });
             self.stored_tree = root;
+            self.phys_dirty = false;
         }
         Ok(out)
     }
@@ -379,6 +403,7 @@ impl OmapWriter {
     /// Ends the transaction.
     pub fn end_transaction(&mut self) {
         self.tree.end_transaction();
+        self.phys_dirty = false;
         self.phys_fresh = false;
     }
 
