@@ -86,6 +86,47 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> R
     })
 }
 
+/// What the writer would say about the container in `source` and each of its
+/// volumes, by reading only (the app's question before "Enable writing").
+///
+/// Runs the same refusals as [`mount_writable`] over a target that fails every
+/// write, so nothing can reach the disk. A container refusal is the
+/// [`atlas_fs_core::error::Error::ReadOnly`]; otherwise each volume says
+/// whether it may be written, in the order [`ApfsWrite::volumes`] uses.
+pub fn write_check(
+    source: Arc<dyn atlas_fs_core::io::block::BlockSource>,
+) -> Result<Vec<WriteVolume>> {
+    let w = mount_writable(Arc::new(NoWrite(source)), WriteOptions::default())?;
+    Ok(w.volumes().to_vec())
+}
+
+/// A source that refuses every write.
+struct NoWrite(Arc<dyn atlas_fs_core::io::block::BlockSource>);
+
+impl atlas_fs_core::io::block::BlockSource for NoWrite {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn sector_size(&self) -> u32 {
+        self.0.sector_size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.0.read_at(offset, buf)
+    }
+    fn read_bulk(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.0.read_bulk(offset, buf)
+    }
+}
+
+impl BlockTarget for NoWrite {
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<()> {
+        Err(read_only("Checking only: nothing is written"))
+    }
+    fn flush(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// `apfs_fs_reserve_block_count` in the volume superblock.
 const SB_RESERVE: usize = 72;
 const RESERVE_REFUSAL: &str = "A volume of this disk reserves space for itself: write it on a Mac";
@@ -150,6 +191,13 @@ impl ApfsWrite {
 
     /// Commits and ends the mount: the volumes taken from it refuse further writes.
     pub fn close(self) -> Result<()> {
+        self.finish()
+    }
+
+    /// [`Self::close`] for a writer that is shared (the app keeps one per
+    /// container behind an `Arc`): the volumes taken from it refuse further
+    /// writes, and the open transaction is committed.
+    pub fn finish(&self) -> Result<()> {
         self.shared.closed.store(true, Ordering::Release);
         self.lock().commit(false).map(|_| ())
     }
@@ -212,6 +260,21 @@ mod tests {
         assert!(w.require_writable(0).is_ok());
         assert!(w.require_writable(1).is_err());
         w.close().unwrap();
+    }
+
+    #[test]
+    fn write_check_names_the_volumes_and_writes_nothing() {
+        let t = Sparse::fixture();
+        t.clear_log();
+        let found = write_check(t.clone()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].refusal, None);
+        assert!(t.log().is_empty(), "the check wrote to the disk");
+        // A damaged container is refused with a reason, still without a write.
+        let bad = Sparse::fixture();
+        bad.set_block(0, &[0xAB; 4096]);
+        assert!(write_check(bad.clone()).is_err());
+        assert!(bad.log().is_empty());
     }
 
     fn bytes(fs: &dyn atlas_fs_core::fs::FileSystem, node: atlas_fs_core::fs::NodeId) -> Vec<u8> {

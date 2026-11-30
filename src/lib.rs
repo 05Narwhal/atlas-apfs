@@ -94,7 +94,7 @@ pub mod volume;
 pub(crate) mod write;
 
 pub use volume::Volume;
-pub use write::mount::{ApfsWrite, WriteOptions, WriteVolume, mount_writable};
+pub use write::mount::{ApfsWrite, WriteOptions, WriteVolume, mount_writable, write_check};
 pub use write::volume::VolumeWrite;
 
 use container::Container;
