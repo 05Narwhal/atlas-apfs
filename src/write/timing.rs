@@ -55,8 +55,11 @@ fn time_open_copy_and_check() {
         let v = w.volume(0).expect("volume");
         let wr = v.writer().expect("writer");
         let times = NewTimes::default();
+        let tag = std::process::id();
         let root = v.root();
-        let folder = wr.create_dir(root, "bench", &times).expect("folder");
+        let folder = wr
+            .create_dir(root, &format!("bench-{tag}"), &times)
+            .expect("folder");
         let n = 300usize;
         let body = [7u8; 600];
         // A listing after every file: the volume commits before each read.
@@ -75,7 +78,9 @@ fn time_open_copy_and_check() {
         }
         let listed_ms = ms(t);
         // The same number of files in one batch, one listing at the end.
-        let folder2 = wr.create_dir(root, "bench2", &times).expect("folder");
+        let folder2 = wr
+            .create_dir(root, &format!("batch-{tag}"), &times)
+            .expect("folder");
         let t = Instant::now();
         wr.batch(&mut |w2| {
             for i in 0..n {
@@ -93,6 +98,30 @@ fn time_open_copy_and_check() {
         .expect("batch");
         let batch_ms = ms(t);
         assert_eq!(list_count(&*v, folder2), n);
+        // The space manager's own loops: allocating a large file's blocks and freeing them.
+        // The write includes the medium; the removal is bitmap work and one commit.
+        if std::fs::metadata(path).expect("metadata").len() >= 1 << 30 {
+            use std::io::Read as _;
+            let big = 256u64 << 20;
+            let t = Instant::now();
+            let node = wr
+                .create_file(
+                    root,
+                    &format!("big-{tag}"),
+                    &mut std::io::repeat(1).take(big),
+                    big,
+                    &times,
+                    &mut |_| ControlFlow::Continue(()),
+                )
+                .expect("big file");
+            let write_ms = ms(t);
+            let t = Instant::now();
+            wr.batch(&mut |w2| w2.remove(node)).expect("removes");
+            println!(
+                "TIMING {path}: 256 MiB written {write_ms:.0} ms, removed {:.1} ms",
+                ms(t)
+            );
+        }
         // One plain listing of a folder after the commit.
         let t = Instant::now();
         let _ = list_count(&*v, folder);
