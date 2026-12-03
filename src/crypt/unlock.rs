@@ -21,6 +21,7 @@ use crate::container::Container;
 use crate::volume::{ApfsSuperblock, Volume, check_features};
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{FileSystem, LockedVolume};
+use atlas_fs_core::io::block::BlockSource;
 
 /// The user UUID of a personal recovery key's unlock record
 /// (`APFS_FV_PERSONAL_RECOVERY_KEY_UUID`).
@@ -80,6 +81,35 @@ pub(crate) fn locked(
     sb: ApfsSuperblock,
     slot: usize,
 ) -> Result<Arc<dyn LockedVolume>> {
+    Ok(Arc::new(prepare(container, sb, slot)?))
+}
+
+/// The cipher that opens the encrypted volume in slot `slot` of the container
+/// in `source`: the very one its file-system tree was read through. The writer
+/// takes it from here and never derives one of its own.
+pub(crate) fn cipher_of(
+    source: Arc<dyn BlockSource>,
+    slot: usize,
+    secret: &str,
+) -> Result<Arc<VolumeCipher>> {
+    let container = Container::open(source)?;
+    let &oid = container
+        .superblock
+        .fs_oids
+        .get(slot)
+        .ok_or_else(|| Error::unsupported("there is no such volume"))?;
+    let sb = crate::read_superblock(&container, oid)?;
+    let (cipher, _) = prepare(&container, sb, slot)?.open(secret)?;
+    Ok(cipher)
+}
+
+/// Whether a typed secret can ever open the encrypted volume `sb`: its
+/// keybags are read, no key is derived.
+pub(crate) fn openable(container: &Arc<Container>, sb: ApfsSuperblock, slot: usize) -> Result<()> {
+    prepare(container, sb, slot).map(|_| ())
+}
+
+fn prepare(container: &Arc<Container>, sb: ApfsSuperblock, slot: usize) -> Result<Locked> {
     check_features(&sb)?;
     // While a volume is being encrypted or decrypted only some of its data is
     // under the key, and reading the rest through it would give noise.
@@ -140,14 +170,14 @@ pub(crate) fn locked(
         .find(|e| e.tag == TAG_PASSPHRASE_HINT)
         .and_then(|e| hint_text(&e.data));
     let space = u16::try_from(slot.saturating_add(1)).unwrap_or(u16::MAX);
-    Ok(Arc::new(Locked {
+    Ok(Locked {
         container: Arc::clone(container),
         sb,
         space,
         vek,
         keks,
         hint,
-    }))
+    })
 }
 
 /// A hint: UTF-8 up to the first NUL, without control characters.
@@ -296,18 +326,27 @@ impl LockedVolume for Locked {
     }
 
     fn unlock(&self, password: &str) -> Result<Arc<dyn FileSystem>> {
+        let (_, volume) = self.open(password)?;
+        Ok(Arc::new(volume))
+    }
+}
+
+impl Locked {
+    /// The volume opened with `password`, and the cipher it opened with.
+    fn open(&self, password: &str) -> Result<(Arc<VolumeCipher>, Volume)> {
         let kek = self.kek(password)?;
         let mut failure = None;
         for vek in self.volume_keys(&kek)? {
             let cipher = VolumeCipher::new(&vek, self.container.blocks.block_size, self.space)
                 .ok_or_else(|| corrupt("container keybag", "the volume key has a wrong length"))?;
+            let cipher = Arc::new(cipher);
             match Volume::open_encrypted(
                 Arc::clone(&self.container),
                 self.sb.clone(),
                 self.container.xid(),
-                Arc::new(cipher),
+                Arc::clone(&cipher),
             ) {
-                Ok(volume) => return Ok(Arc::new(volume)),
+                Ok(volume) => return Ok((cipher, volume)),
                 Err(e) => failure = Some(e),
             }
         }

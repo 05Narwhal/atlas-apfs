@@ -68,6 +68,7 @@ fn meta_config() -> Config {
         subtype: TYPE_SNAPMETATREE,
         cmp: meta_cmp(),
         structure: "snapshot metadata tree",
+        cipher: None,
     }
 }
 
@@ -80,6 +81,7 @@ fn omap_snap_config() -> Config {
         subtype: TYPE_OMAP_SNAPSHOT,
         cmp,
         structure: "object map snapshot tree",
+        cipher: None,
     }
 }
 

@@ -659,6 +659,16 @@ impl SpacemanWriter {
         })
     }
 
+    /// Errors unless every block of the run of `count` at `paddr` is marked
+    /// used.
+    pub fn require_used_run(&mut self, blocks: &Blocks, paddr: u64, count: u64) -> Result<()> {
+        let end = paddr
+            .checked_add(count)
+            .filter(|&end| end <= self.block_count)
+            .ok_or(SpaceError::Damaged("block range"))?;
+        self.require_used(blocks, paddr, end)
+    }
+
     /// True when a commit would write something: a chunk changed.
     pub fn is_dirty(&self) -> bool {
         self.chunks.iter().any(|c| c.dirty)

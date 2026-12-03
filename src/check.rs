@@ -21,14 +21,17 @@
 )]
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::btree::{Layout, NodeSpec, read_node};
+use crate::btree::{Layout, NodeSpec, read_node_with};
 use crate::bytes::{le_u32, le_u64};
 use crate::container::{Blocks, Container};
+use crate::crypt::VolumeCipher;
 use crate::object::{self, TYPE_FS, TYPE_OMAP};
-use crate::omap::{OMAP_VAL_DELETED, Omap};
+use crate::omap::{OMAP_VAL_DELETED, OMAP_VAL_ENCRYPTED, Omap};
 use crate::write::checkpoint::Rings;
+use crate::write::fs::is_encrypted;
 use crate::write::spaceman::SpacemanWriter;
 use atlas_fs_core::error::Result;
 use atlas_fs_core::io::block::BlockSource;
@@ -50,6 +53,8 @@ const TYPE_MASK_60: u64 = (1 << 60) - 1;
 pub struct CheckReport {
     /// Everything wrong, one line each. Empty: clean.
     pub errors: Vec<String>,
+    /// What was not looked at (the files of a locked volume), one line each.
+    pub unchecked: Vec<String>,
     /// Checkpoints in the descriptor ring that verified.
     pub checkpoints: usize,
     /// Blocks the newest checkpoint reaches.
@@ -57,9 +62,9 @@ pub struct CheckReport {
 }
 
 impl CheckReport {
-    /// True when nothing was found.
+    /// True when everything was looked at and nothing was found.
     pub fn is_clean(&self) -> bool {
-        self.errors.is_empty()
+        self.errors.is_empty() && self.unchecked.is_empty()
     }
 }
 
@@ -98,6 +103,8 @@ struct Check<'a> {
     report: CheckReport,
     /// False while walking nodes the object map already accounted for.
     mark: bool,
+    /// Set while walking the file-system tree of an unlocked volume.
+    cipher: Option<Arc<VolumeCipher>>,
 }
 
 /// What a walk of one tree gathered.
@@ -114,6 +121,32 @@ impl Check<'_> {
             Ordering::Less => self.report.errors.push(what),
             Ordering::Equal => self.report.errors.push("more errors not listed".into()),
             Ordering::Greater => {}
+        }
+    }
+
+    /// The cipher node `oid` of a virtual tree is read with: set when its
+    /// mapping says it is encrypted. Every node of the file-system tree of an
+    /// encrypted volume is.
+    fn node_cipher(
+        &mut self,
+        what: &str,
+        oid: u64,
+        omap: Option<(&Omap, u64)>,
+    ) -> Option<Arc<VolumeCipher>> {
+        let (om, xid) = omap?;
+        let flags = om.lookup(self.blocks, oid, xid).ok().flatten()?.flags;
+        if flags & OMAP_VAL_ENCRYPTED != 0 {
+            if self.cipher.is_none() {
+                self.err(format!(
+                    "{what}: node {oid} is marked encrypted on a plain volume"
+                ));
+            }
+            self.cipher.clone()
+        } else {
+            if self.cipher.is_some() {
+                self.err(format!("{what}: node {oid} is not marked encrypted"));
+            }
+            None
         }
     }
 
@@ -158,7 +191,9 @@ impl Check<'_> {
             subtype,
             structure: what,
         };
-        let node = match read_node(self.blocks, root, &spec(root_oid)) {
+        let root_cipher = self.node_cipher(what, root_oid, omap);
+        let node = match read_node_with(self.blocks, root, &spec(root_oid), root_cipher.as_deref())
+        {
             Ok(n) => n,
             Err(e) => {
                 self.err(format!("{what}: root at {root}: {e}"));
@@ -221,7 +256,13 @@ impl Check<'_> {
                         }
                     },
                 };
-                match read_node(self.blocks, child_paddr, &spec(headers_oid)) {
+                let child_cipher = self.node_cipher(what, id, omap);
+                match read_node_with(
+                    self.blocks,
+                    child_paddr,
+                    &spec(headers_oid),
+                    child_cipher.as_deref(),
+                ) {
                     Ok(c) => {
                         if c.level + 1 != n.level || c.len() == 0 {
                             self.err(format!(
@@ -253,8 +294,17 @@ fn pair(k: &[u8]) -> (u64, u64) {
     (le_u64(k, 0).unwrap_or(0), le_u64(k, 8).unwrap_or(0))
 }
 
-/// Checks the container in `source`.
+/// Checks the container in `source`. The files of an encrypted volume are not
+/// checked, which the report says.
 pub fn check(source: Arc<dyn BlockSource>) -> Result<CheckReport> {
+    check_with(source, &BTreeMap::new())
+}
+
+/// [`check`] with the ciphers of unlocked volumes, by volume oid.
+pub(crate) fn check_with(
+    source: Arc<dyn BlockSource>,
+    keys: &BTreeMap<u64, Arc<VolumeCipher>>,
+) -> Result<CheckReport> {
     let container = Container::open(source.clone())?;
     let blocks = Arc::clone(&container.blocks);
     let mut c = Check {
@@ -262,6 +312,7 @@ pub fn check(source: Arc<dyn BlockSource>) -> Result<CheckReport> {
         reached: Bits::new(blocks.block_count),
         report: CheckReport::default(),
         mark: true,
+        cipher: None,
     };
     let raw0 = blocks.block(0)?;
     let rings = Rings::of(&raw0, blocks.block_count)?;
@@ -310,6 +361,14 @@ pub fn check(source: Arc<dyn BlockSource>) -> Result<CheckReport> {
         u64::from(rings.desc_blocks),
     );
     c.reach("data ring", rings.data_base, u64::from(rings.data_blocks));
+    let nx = &container.superblock;
+    let (key_runs, keys_read) = crate::crypt::key_ranges(&blocks, nx.keylocker, &nx.uuid);
+    for (start, count) in key_runs {
+        c.reach("keybag", start, count);
+    }
+    if !keys_read {
+        c.err("the container keybag cannot be read".into());
+    }
     // The space manager and its pool.
     let sm_entry = newest
         .maps
@@ -360,7 +419,7 @@ pub fn check(source: Arc<dyn BlockSource>) -> Result<CheckReport> {
         }
     }
     for (oid, paddr) in volumes {
-        check_volume(&mut c, oid, paddr, xid);
+        check_volume(&mut c, oid, paddr, xid, keys.get(&oid));
     }
     // Space: what is reached against what the bitmaps say.
     if let Some(a) = audit {
@@ -459,7 +518,13 @@ fn walk_extref(c: &mut Check<'_>, root: u64) -> Leaves {
     w.records
 }
 
-fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
+fn check_volume(
+    c: &mut Check<'_>,
+    oid: u64,
+    paddr: u64,
+    xid: u64,
+    key: Option<&Arc<VolumeCipher>>,
+) {
     let what = "volume superblock";
     let sb = match c.blocks.block(paddr) {
         Ok(b) => b,
@@ -485,8 +550,13 @@ fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
     let hashed = le_u64(&sb, 56).unwrap_or(0) & 0x9 != 0;
     let mut fs_records = None;
     let mut extref_records = Vec::new();
+    let encrypted = is_encrypted(&sb);
     match om.lookup(c.blocks, root_oid, xid) {
+        Ok(Some(_)) if encrypted && key.is_none() => c.report.unchecked.push(format!(
+            "volume {oid} is encrypted and locked: its files were not checked"
+        )),
         Ok(Some(m)) => {
+            c.cipher = key.filter(|_| encrypted).cloned();
             // Its nodes are among the volume's mapped objects (reached above), so
             // the walk only checks them.
             c.mark = false;
@@ -502,6 +572,7 @@ fn check_volume(c: &mut Check<'_>, oid: u64, paddr: u64, xid: u64) {
             );
             fs_records = Some(w.records);
             c.mark = true;
+            c.cipher = None;
         }
         _ => c.err(format!("volume {oid}: the file-system tree is not mapped")),
     }

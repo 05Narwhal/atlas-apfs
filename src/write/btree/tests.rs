@@ -107,13 +107,13 @@ pub(crate) struct MemMap {
 }
 
 impl VirtualMap for MemMap {
-    fn resolve(&mut self, _io: &mut dyn BlockIo, oid: u64) -> Result<u64> {
+    fn resolve(&mut self, _io: &mut dyn BlockIo, oid: u64) -> Result<(u64, u32)> {
         self.map
             .get(&oid)
-            .copied()
+            .map(|&paddr| (paddr, 0))
             .ok_or(Error::NotFound { node: oid })
     }
-    fn remap(&mut self, io: &mut dyn BlockIo, oid: u64, paddr: u64) -> Result<()> {
+    fn remap(&mut self, io: &mut dyn BlockIo, oid: u64, paddr: u64, _: bool) -> Result<()> {
         if let Some(old) = self.map.insert(oid, paddr) {
             io.free(old)?;
         }
@@ -142,6 +142,7 @@ pub(crate) fn omap_config() -> Config {
         subtype: object::TYPE_OMAP_TREE,
         cmp: u64_pair_cmp(),
         structure: "test tree",
+        cipher: None,
     }
 }
 
@@ -426,6 +427,7 @@ fn var_config(virtual_tree: bool) -> Config {
         subtype: object::TYPE_FSTREE,
         cmp: text_cmp(),
         structure: "test fs tree",
+        cipher: None,
     }
 }
 

@@ -134,6 +134,24 @@ pub(crate) fn mount_slot(source: Arc<dyn BlockSource>, index: usize) -> Result<C
     }
 }
 
+/// The volume in slot `index` of the container in `source`, opened with the
+/// `cipher` it was unlocked with (the writer's reader after a checkpoint).
+pub(crate) fn open_unlocked(
+    source: Arc<dyn BlockSource>,
+    index: usize,
+    cipher: Arc<crypt::VolumeCipher>,
+) -> Result<Volume> {
+    let container = Container::open(source)?;
+    let &oid = container
+        .superblock
+        .fs_oids
+        .get(index)
+        .ok_or_else(|| Error::unsupported("there is no such volume"))?;
+    let sb = read_superblock(&container, oid)?;
+    let xid = container.xid();
+    Volume::open_encrypted(Arc::clone(&container), sb, xid, cipher)
+}
+
 /// The volume superblock named by the virtual oid `oid`, as of the
 /// container's checkpoint.
 fn read_superblock(container: &Container, oid: u64) -> Result<ApfsSuperblock> {

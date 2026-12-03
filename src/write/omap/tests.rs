@@ -44,21 +44,21 @@ fn a_changed_object_replaces_its_mapping_and_frees_its_block() {
     commit(&mut io, &mut omap);
     io.next_transaction();
     let (a, b) = (io.alloc().unwrap(), io.alloc().unwrap());
-    omap.remap(&mut io, 40, a).unwrap();
-    omap.remap(&mut io, 41, b).unwrap();
+    omap.remap(&mut io, 40, a, false).unwrap();
+    omap.remap(&mut io, 41, b, false).unwrap();
     commit(&mut io, &mut omap);
     io.next_transaction();
     // The next transaction changes 40: one entry, the old block queued.
     let x = io.xid;
     let c = io.alloc().unwrap();
-    omap.remap(&mut io, 40, c).unwrap();
+    omap.remap(&mut io, 40, c, false).unwrap();
     assert!(io.queued.contains(&a));
     assert_eq!(omap.entry_count(), 2);
     assert_eq!(at(&mut omap, &mut io, 40, x), Some((c, x)));
     assert_eq!(at(&mut omap, &mut io, 40, x - 1), None);
     // Changed again in the same transaction: the first new block goes straight back.
     let d = io.alloc().unwrap();
-    omap.remap(&mut io, 40, d).unwrap();
+    omap.remap(&mut io, 40, d, false).unwrap();
     assert!(io.released.contains(&c));
     assert_eq!(omap.entry_count(), 2);
     commit(&mut io, &mut omap);
@@ -74,15 +74,15 @@ fn a_snapshot_keeps_the_mappings_it_reaches() {
     io.xid = 3;
     let mut omap = OmapWriter::create(&mut io, 0).unwrap();
     let (a, b) = (io.alloc().unwrap(), io.alloc().unwrap());
-    omap.remap(&mut io, 10, a).unwrap();
-    omap.remap(&mut io, 11, b).unwrap();
+    omap.remap(&mut io, 10, a, false).unwrap();
+    omap.remap(&mut io, 11, b, false).unwrap();
     commit(&mut io, &mut omap);
     // A snapshot was taken at xid 5 (by macOS; we never take one).
     omap.newest_snap = 5;
     io.next_transaction();
     io.xid = 6;
     let c = io.alloc().unwrap();
-    omap.remap(&mut io, 10, c).unwrap();
+    omap.remap(&mut io, 10, c, false).unwrap();
     assert!(!io.queued.contains(&a), "block a is the snapshot's");
     assert_eq!(at(&mut omap, &mut io, 10, 5), Some((a, 3)));
     assert_eq!(at(&mut omap, &mut io, 10, 6), Some((c, 6)));
@@ -91,7 +91,7 @@ fn a_snapshot_keeps_the_mappings_it_reaches() {
     // Changed again after the snapshot: the xid-6 entry is nobody's, so it goes.
     io.xid = 7;
     let d = io.alloc().unwrap();
-    omap.remap(&mut io, 10, d).unwrap();
+    omap.remap(&mut io, 10, d, false).unwrap();
     assert!(io.queued.contains(&c));
     assert_eq!(omap.entry_count(), 3, "(10,3) (10,7) (11,3)");
     commit(&mut io, &mut omap);
@@ -121,7 +121,7 @@ fn a_snapshot_keeps_the_mappings_it_reaches() {
     io.next_transaction();
     io.xid = 9;
     let e = io.alloc().unwrap();
-    omap.remap(&mut io, 10, e).unwrap();
+    omap.remap(&mut io, 10, e, false).unwrap();
     assert_eq!(at(&mut omap, &mut io, 10, 9), Some((e, 9)));
     // The snapshot still sees what it saw.
     assert_eq!(at(&mut omap, &mut io, 10, 5), Some((a, 3)));
@@ -132,7 +132,7 @@ fn without_a_snapshot_a_deleted_object_leaves_nothing() {
     let mut io = MemIo::new();
     let mut omap = OmapWriter::create(&mut io, 0).unwrap();
     let a = io.alloc().unwrap();
-    omap.remap(&mut io, 7, a).unwrap();
+    omap.remap(&mut io, 7, a, false).unwrap();
     commit(&mut io, &mut omap);
     io.next_transaction();
     omap.unmap(&mut io, 7).unwrap();
@@ -140,7 +140,7 @@ fn without_a_snapshot_a_deleted_object_leaves_nothing() {
     assert_eq!(omap.entry_count(), 0);
     // Mapped and unmapped in one transaction: the block goes straight back.
     let b = io.alloc().unwrap();
-    omap.remap(&mut io, 8, b).unwrap();
+    omap.remap(&mut io, 8, b, false).unwrap();
     omap.unmap(&mut io, 8).unwrap();
     assert!(io.released.contains(&b));
     assert_eq!(omap.entry_count(), 0);
@@ -180,7 +180,7 @@ fn many_objects_over_many_transactions_match_a_model() {
                 }
             } else {
                 let p = io.alloc().unwrap();
-                omap.remap(&mut io, oid, p).unwrap();
+                omap.remap(&mut io, oid, p, false).unwrap();
                 match hist.last().copied() {
                     Some((x, _)) if x == io.xid => {
                         hist.pop();
@@ -230,6 +230,7 @@ fn fs_config() -> Config {
         subtype: object::TYPE_FSTREE,
         cmp: Arc::new(|a: &[u8], b: &[u8]| a.cmp(b)),
         structure: "test fs tree",
+        cipher: None,
     }
 }
 
@@ -485,7 +486,7 @@ mod real {
             }
             // The volume superblock moves to a new block (same content, or the new omap).
             let new_vol = io.alloc().unwrap();
-            comap.remap(&mut io, vol_oid, new_vol).unwrap();
+            comap.remap(&mut io, vol_oid, new_vol, false).unwrap();
             writes.push(BlockWrite {
                 paddr: new_vol,
                 data: vol_block,

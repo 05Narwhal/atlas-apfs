@@ -7,6 +7,9 @@
 pub(crate) mod btree;
 pub(crate) mod checkpoint;
 pub(crate) mod clone;
+pub(crate) mod encrypted;
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) mod encrypted_testkit;
 pub(crate) mod files;
 pub(crate) mod fold_table;
 pub(crate) mod freequeue;

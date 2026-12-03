@@ -53,8 +53,8 @@ fn make(v: Variant) -> Arc<Sparse> {
 type Ids = (u64, u64, u64, u64);
 
 fn make_then(v: Variant, then: fn(&mut Op<'_>, Ids) -> Result<()>) -> (Arc<Sparse>, Ids) {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let ids = w
         .operate(1026, NOW, |op| {
             let root = NodeId(ROOT_ID);
@@ -434,7 +434,6 @@ fn our_checker_wants_the_inode_to_carry_the_primary_name() {
 
 mod public {
     use super::*;
-    use crate::{WriteOptions, mount_writable};
     use atlas_fs_core::fs::{FileSystem, LinkKind, Stream};
 
     fn go() -> impl FnMut(u64) -> ControlFlow<()> {
@@ -460,8 +459,8 @@ mod public {
 
     #[test]
     fn names_are_added_seen_by_every_lookup_and_removed_one_at_a_time() {
-        let t = Sparse::fixture();
-        let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let w = crate::write::fs::tests::mount_unlocked(&t);
         let v = w.volume(0).unwrap();
         let wr = v.writer().unwrap();
         let none = NewTimes::default();
@@ -537,8 +536,8 @@ mod public {
 
     #[test]
     fn the_blocks_of_a_linked_file_go_with_its_last_name_only() {
-        let t = Sparse::fixture();
-        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let mut w = crate::write::fs::tests::open(&t);
         let free0 = w.free_blocks();
         let root = NodeId(ROOT_ID);
         let data = pattern(200_000);
@@ -573,14 +572,14 @@ mod public {
         w.commit(true).unwrap();
         w.commit(true).unwrap();
         assert_eq!(w.free_blocks(), free0);
-        let r = crate::check::check(t).unwrap();
+        let r = crate::write::fs::tests::report(&t);
         assert!(r.is_clean(), "{:?}", r.errors);
     }
 
     #[test]
     fn links_carry_attributes_symlinks_and_sparse_files_along() {
-        let t = Sparse::fixture();
-        let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let w = crate::write::fs::tests::mount_unlocked(&t);
         let v = w.volume(0).unwrap();
         let wr = v.writer().unwrap();
         let none = NewTimes::default();
@@ -661,12 +660,12 @@ mod public {
                 let mut root = op.need_inode(ROOT_ID)?;
                 op.touch_parent(ROOT_ID, &mut root, -1)
             });
-            let mut w = ContainerWriter::open(t.clone()).unwrap();
-            let r = crate::check::check(t.clone()).unwrap();
+            let mut w = crate::write::fs::tests::open(&t);
+            let r = crate::write::fs::tests::report(&t);
             assert!(r.is_clean(), "{:?}", r.errors);
             w.operate(1026, NOW, |op| then(op, ids)).unwrap();
             w.commit(false).unwrap();
-            let r = crate::check::check(t).unwrap();
+            let r = crate::write::fs::tests::report(&t);
             assert!(r.is_clean(), "{:?}", r.errors);
         };
         leftover(|op, (f, _, _, _)| op.rename(NodeId(f), NodeId(ROOT_ID), "back"));
@@ -709,7 +708,7 @@ mod public {
         ];
         for (tag, v) in broken {
             let t = make(v);
-            let mut w = ContainerWriter::open(t).unwrap();
+            let mut w = crate::write::fs::tests::open(&t);
             for step in 0..3 {
                 let r = w.operate(1026, NOW, |op| match step {
                     0 => op.link(NodeId(16), NodeId(ROOT_ID), "extra"),
@@ -781,5 +780,15 @@ mod public {
             let r = crate::check::check(target).unwrap();
             assert!(r.is_clean(), "{:?}", r.errors);
         }
+    }
+
+    /// The tests above, again on the encrypted volume.
+    #[test]
+    fn on_an_encrypted_volume() {
+        crate::write::fs::tests::on_encrypted(&[
+            names_are_added_seen_by_every_lookup_and_removed_one_at_a_time,
+            the_blocks_of_a_linked_file_go_with_its_last_name_only,
+            links_carry_attributes_symlinks_and_sparse_files_along,
+        ]);
     }
 }

@@ -43,7 +43,9 @@ use crate::btree::{
     MAX_LEVEL, NODE_HEADER_END, Node, NodeSpec, TreeInfo,
 };
 use crate::bytes::le_u64;
+use crate::crypt::VolumeCipher;
 use crate::object::{self, TYPE_BTREE, TYPE_BTREE_NODE};
+use crate::omap::OMAP_VAL_ENCRYPTED;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 
 /// `BTREE_KV_NONALIGNED`: keys and values need not start on 8-byte boundaries.
@@ -90,11 +92,13 @@ pub(crate) trait BlockIo {
 
 /// The object map a virtual tree's nodes are mapped through.
 pub(crate) trait VirtualMap {
-    /// Where `oid` is as of the open transaction.
-    fn resolve(&mut self, io: &mut dyn BlockIo, oid: u64) -> Result<u64>;
-    /// `oid` now lives at `paddr` (a changed or a new object). Handles the
-    /// previous block under the snapshot rule (design §5.2).
-    fn remap(&mut self, io: &mut dyn BlockIo, oid: u64, paddr: u64) -> Result<()>;
+    /// Where `oid` is as of the open transaction: its block and its mapping's
+    /// flags (`OMAP_VAL_*`).
+    fn resolve(&mut self, io: &mut dyn BlockIo, oid: u64) -> Result<(u64, u32)>;
+    /// `oid` now lives at `paddr` (a changed or a new object), stored
+    /// encrypted when `encrypted` says so. Handles the previous block under
+    /// the snapshot rule (design §5.2).
+    fn remap(&mut self, io: &mut dyn BlockIo, oid: u64, paddr: u64, encrypted: bool) -> Result<()>;
     /// `oid` is gone (an emptied node).
     fn unmap(&mut self, io: &mut dyn BlockIo, oid: u64) -> Result<()>;
 }
@@ -118,6 +122,9 @@ pub(crate) struct Config {
     pub subtype: u16,
     pub cmp: KeyCmp,
     pub structure: &'static str,
+    /// Set for the file-system tree of an encrypted volume: every node it
+    /// writes is encrypted with it, and its mapping says so.
+    pub cipher: Option<Arc<VolumeCipher>>,
 }
 
 /// One record. `val` is `None` for a ghost (a fixed tree's key without a value).
@@ -291,15 +298,25 @@ impl TreeWriter {
         id: u64,
         level: Option<u16>,
     ) -> Result<(WNode, Option<TreeInfo>)> {
-        let paddr = if cfg.virtual_tree {
+        let (paddr, flags) = if cfg.virtual_tree {
             ctx.map
                 .as_mut()
                 .ok_or_else(|| corrupt(cfg.structure, id, "a virtual tree without an object map"))?
                 .resolve(&mut *ctx.io, id)?
         } else {
-            id
+            (id, 0)
         };
-        let data = ctx.io.read(paddr)?;
+        let mut data = ctx.io.read(paddr)?;
+        if flags & OMAP_VAL_ENCRYPTED != 0 {
+            let cipher = cfg
+                .cipher
+                .as_ref()
+                .ok_or_else(|| Error::unsupported("encrypted volume"))?;
+            let first = cipher
+                .first_unit(paddr)
+                .ok_or_else(|| corrupt(cfg.structure, paddr, "block address"))?;
+            cipher.decrypt(first, &mut data);
+        }
         let header = object::verify(
             &data,
             paddr,
@@ -623,7 +640,7 @@ impl TreeWriter {
                         "a virtual tree without an object map",
                     )
                 })?;
-                map.remap(&mut *ctx.io, id, new)?;
+                map.remap(&mut *ctx.io, id, new, self.cfg.cipher.is_some())?;
                 let n = self.node(id)?;
                 n.paddr = new;
                 n.fresh = true;
@@ -675,7 +692,7 @@ impl TreeWriter {
                     "a virtual tree without an object map",
                 )
             })?;
-            map.remap(&mut *ctx.io, oid, paddr)?;
+            map.remap(&mut *ctx.io, oid, paddr, self.cfg.cipher.is_some())?;
             oid
         } else {
             paddr
@@ -906,11 +923,15 @@ impl TreeWriter {
         ids.sort_unstable();
         let mut out = Vec::with_capacity(ids.len());
         for (_, id) in ids {
-            let data = self.encode(&self.nodes[&id], id == self.root, xid)?;
-            out.push(BlockWrite {
-                paddr: self.nodes[&id].paddr,
-                data,
-            });
+            let mut data = self.encode(&self.nodes[&id], id == self.root, xid)?;
+            let paddr = self.nodes[&id].paddr;
+            // The checksum is over the plain node; the disk holds it encrypted.
+            if let Some(cipher) = &self.cfg.cipher
+                && !cipher.encrypt_at(paddr, &mut data)
+            {
+                return Err(corrupt(self.cfg.structure, paddr, "block address"));
+            }
+            out.push(BlockWrite { paddr, data });
             self.node(id)?.dirty = false;
         }
         Ok(out)

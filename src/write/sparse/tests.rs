@@ -7,11 +7,7 @@
 #![allow(clippy::single_range_in_vec_init, clippy::useless_vec)]
 
 use super::*;
-use crate::write::testkit::Sparse;
-use crate::write::tx::ContainerWriter;
-use crate::{WriteOptions, mount_writable};
 use atlas_fs_core::fs::{FileSystem, NewFile, Stream};
-use std::sync::Arc;
 
 const BS: u64 = 4096;
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -212,8 +208,8 @@ fn layouts() -> Vec<(usize, Vec<Range<u64>>)> {
 
 #[test]
 fn files_with_holes_read_back_and_the_checker_is_clean() {
-    let t = Sparse::fixture();
-    let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let w = crate::write::fs::tests::mount_unlocked(&t);
     let v = w.volume(0).unwrap();
     let wr = v.writer().unwrap();
     let mut made = Vec::new();
@@ -227,7 +223,7 @@ fn files_with_holes_read_back_and_the_checker_is_clean() {
     assert!(r.is_clean(), "{:?}", r.errors);
     // A new mount reads the same bytes.
     drop(w);
-    let w2 = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let w2 = crate::write::fs::tests::mount_unlocked(&t);
     let v2 = w2.volume(0).unwrap();
     for (id, full) in &made {
         assert_eq!(&bytes(&*v2, *id), full);
@@ -238,8 +234,8 @@ fn files_with_holes_read_back_and_the_checker_is_clean() {
 
 #[test]
 fn a_hole_costs_no_blocks_and_removing_the_file_gives_the_data_back() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let free0 = w.free_blocks();
     let len = 1000 * BS as usize;
     let holes = [BS..999 * BS];
@@ -262,32 +258,23 @@ fn a_hole_costs_no_blocks_and_removing_the_file_gives_the_data_back() {
     // Two blocks of data (and a few for the records), not a thousand.
     let used = free0 - w.free_blocks();
     assert!((2..40).contains(&used), "{used} blocks used");
-    let r = crate::check::check(t.clone()).unwrap();
+    let r = crate::write::fs::tests::report(&t);
     assert!(r.is_clean(), "{:?}", r.errors);
-    let v = mount_view(&t);
+    let v = crate::write::fs::tests::reader_fs(&t);
     assert_eq!(bytes(&*v, id), full);
     w.operate(1026, NOW, |op| op.remove(id)).unwrap();
     w.commit(false).unwrap();
     w.commit(true).unwrap();
     w.commit(true).unwrap();
     assert_eq!(w.free_blocks(), free0);
-    let r = crate::check::check(t).unwrap();
+    let r = crate::write::fs::tests::report(&t);
     assert!(r.is_clean(), "{:?}", r.errors);
-}
-
-fn mount_view(t: &Arc<Sparse>) -> Arc<dyn FileSystem> {
-    for v in crate::mount(t.clone()).unwrap() {
-        if let atlas_fs_core::fs::VolumeState::Ready(fs) = v.state {
-            return fs;
-        }
-    }
-    panic!("no volume");
 }
 
 #[test]
 fn a_failed_or_cancelled_create_leaves_nothing_behind() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let len = 20 * BS as usize;
     let holes = [3 * BS..9 * BS];
     let (_, stripped) = with_holes(len, &holes, 1);
@@ -323,14 +310,14 @@ fn a_failed_or_cancelled_create_leaves_nothing_behind() {
     // A name that exists.
     w.commit(false).unwrap();
     assert_eq!(w.free_blocks(), free0);
-    let r = crate::check::check(t).unwrap();
+    let r = crate::write::fs::tests::report(&t);
     assert!(r.is_clean(), "{:?}", r.errors);
 }
 
 #[test]
 fn overwriting_a_sparse_file_drops_its_sparse_marks() {
-    let t = Sparse::fixture();
-    let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let w = crate::write::fs::tests::mount_unlocked(&t);
     let v = w.volume(0).unwrap();
     let wr = v.writer().unwrap();
     let (id, _) = sparse_file(wr, v.root(), "s", 10 * 4096, &[BS..8 * BS], 2);
@@ -352,8 +339,8 @@ fn overwriting_a_sparse_file_drops_its_sparse_marks() {
 
 #[test]
 fn a_sparse_file_can_be_renamed_and_takes_attributes() {
-    let t = Sparse::fixture();
-    let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let w = crate::write::fs::tests::mount_unlocked(&t);
     let v = w.volume(0).unwrap();
     let wr = v.writer().unwrap();
     let (id, full) = sparse_file(wr, v.root(), "s", 10 * 4096, &[BS..8 * BS], 2);
@@ -369,8 +356,8 @@ fn a_sparse_file_can_be_renamed_and_takes_attributes() {
 #[test]
 #[ignore = "needs apfsck in WSL"]
 fn real_sparse_files() {
-    let t = Sparse::fixture();
-    let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let w = crate::write::fs::tests::mount_unlocked(&t);
     let v = w.volume(0).unwrap();
     let wr = v.writer().unwrap();
     for (i, (len, holes)) in layouts().into_iter().enumerate() {
@@ -378,7 +365,7 @@ fn real_sparse_files() {
     }
     w.close().unwrap();
     assert_eq!(t.apfsck_in_wsl("a5-sparse-1.img"), "", "after the creates");
-    let w2 = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let w2 = crate::write::fs::tests::mount_unlocked(&t);
     let v2 = w2.volume(0).unwrap();
     let wr2 = v2.writer().unwrap();
     let (id, _) = sparse_file(wr2, v2.root(), "again", 12 * 4096, &[BS..5 * BS], 9);
@@ -399,4 +386,16 @@ fn real_sparse_files() {
         "",
         "after overwrite and remove"
     );
+}
+
+/// The tests above, again on the encrypted volume.
+#[test]
+fn on_an_encrypted_volume() {
+    crate::write::fs::tests::on_encrypted(&[
+        files_with_holes_read_back_and_the_checker_is_clean,
+        a_hole_costs_no_blocks_and_removing_the_file_gives_the_data_back,
+        a_failed_or_cancelled_create_leaves_nothing_behind,
+        overwriting_a_sparse_file_drops_its_sparse_marks,
+        a_sparse_file_can_be_renamed_and_takes_attributes,
+    ]);
 }

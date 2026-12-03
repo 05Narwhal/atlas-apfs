@@ -22,6 +22,7 @@ pub(crate) const T_INODE: u8 = 3;
 pub(crate) const T_XATTR: u8 = 4;
 pub(crate) const T_SIBLING_LINK: u8 = 5;
 pub(crate) const T_DSTREAM_ID: u8 = 6;
+pub(crate) const T_CRYPTO_STATE: u8 = 7;
 pub(crate) const T_FILE_EXTENT: u8 = 8;
 pub(crate) const T_DIR_REC: u8 = 9;
 pub(crate) const T_SIBLING_MAP: u8 = 12;
@@ -191,14 +192,21 @@ pub(crate) fn xattr_value_embedded(flags: u16, data: &[u8]) -> Vec<u8> {
 }
 
 /// An extended attribute record's value that points at a data stream `sid`.
-pub(crate) fn xattr_value_stream(flags: u16, sid: u64, size: u64, alloc: u64) -> Vec<u8> {
+pub(crate) fn xattr_value_stream(
+    flags: u16,
+    sid: u64,
+    size: u64,
+    alloc: u64,
+    crypto_id: u64,
+) -> Vec<u8> {
     let mut v = (flags | XATTR_DATA_STREAM).to_le_bytes().to_vec();
     v.extend_from_slice(&48u16.to_le_bytes());
     v.extend_from_slice(&sid.to_le_bytes());
     v.extend_from_slice(&size.to_le_bytes());
     v.extend_from_slice(&alloc.to_le_bytes());
-    // default crypto id, bytes written, bytes read
-    v.extend_from_slice(&[0u8; 24]);
+    v.extend_from_slice(&crypto_id.to_le_bytes());
+    // bytes written, bytes read
+    v.extend_from_slice(&[0u8; 16]);
     v
 }
 
@@ -207,6 +215,22 @@ pub(crate) fn extent_value(len: u64, paddr: u64) -> Vec<u8> {
     let mut v = len.to_le_bytes().to_vec();
     v.extend_from_slice(&paddr.to_le_bytes());
     v.extend_from_slice(&0u64.to_le_bytes());
+    v
+}
+
+/// `j_file_extent_val_t.flags` (the top byte of the length word): `crypto_id`
+/// is the extent's data-unit number, not the id of an encryption record.
+pub(crate) const FEXT_CRYPTO_ID_IS_TWEAK: u64 = 0x01;
+
+/// A file extent record's value on an encrypted volume, for data first written
+/// at `paddr`: the units are numbered by that block (measured on a Mac-made
+/// sample; a hole has block 0).
+pub(crate) fn extent_value_tweaked(len: u64, paddr: u64) -> Vec<u8> {
+    let mut v = (len | (FEXT_CRYPTO_ID_IS_TWEAK << 56))
+        .to_le_bytes()
+        .to_vec();
+    v.extend_from_slice(&paddr.to_le_bytes());
+    v.extend_from_slice(&paddr.to_le_bytes());
     v
 }
 
@@ -384,6 +408,17 @@ impl Ino {
             flags: XF_SYSTEM_FIELD,
             data,
         });
+    }
+    /// Names the encryption record new extents of the data stream use
+    /// (`default_crypto_id`). Nothing without a data stream.
+    pub fn set_default_crypto_id(&mut self, id: u64) {
+        let data = self.fields.iter_mut().find(|f| f.kind == X_DSTREAM);
+        if let Some(to) = data
+            .and_then(|f| f.data.get_mut(16..))
+            .and_then(<[u8]>::first_chunk_mut::<8>)
+        {
+            *to = id.to_le_bytes();
+        }
     }
     /// The name field, without its NUL.
     pub fn name(&self) -> Option<String> {

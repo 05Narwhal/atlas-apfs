@@ -150,7 +150,7 @@ impl Vek {
 }
 
 /// DER for the tests' wrapped keys.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) mod encode {
     use super::*;
 

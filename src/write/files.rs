@@ -476,7 +476,7 @@ impl Op<'_> {
                     }
                 }
                 buf[want..span].fill(0);
-                self.target.write_at((e.paddr + b) * bs, &buf[..span])?;
+                self.write_blocks(e.paddr + b, &mut buf[..span])?;
                 left -= want as u64;
                 done += want as u64;
                 if progress(done).is_break() {
@@ -518,11 +518,8 @@ impl Op<'_> {
         let bs = self.bs();
         let mut logical = 0u64;
         for e in extents {
-            self.fs_put(
-                &extent_key(id, logical),
-                &extent_value(e.count * bs, e.paddr),
-                PutMode::Insert,
-            )?;
+            let value = self.extent_value(e.count * bs, e.paddr);
+            self.fs_put(&extent_key(id, logical), &value, PutMode::Insert)?;
             self.extref_add(e.paddr, e.count, id)?;
             logical += e.count * bs;
         }
@@ -555,7 +552,7 @@ impl Op<'_> {
         let id = self.new_id()?;
         let blocks: u64 = extents.iter().map(|e| e.count).sum();
         let (uid, gid, mode) = owner.unwrap_or((pino.u32_at(I_OWNER), pino.u32_at(I_GROUP), 0o644));
-        let ino = NewInode {
+        let ino = self.new_file_inode(&NewInode {
             parent: parent.0,
             id,
             name,
@@ -566,8 +563,7 @@ impl Op<'_> {
             internal_flags: 0,
             nlink: 1,
             dstream: (len > 0).then_some((len, blocks * self.bs())),
-        }
-        .build();
+        });
         self.put_inode(id, &ino, PutMode::Insert)?;
         self.put_stream(id, &extents, true)?;
         self.add_drec(parent.0, name, id, DT_REG)?;
@@ -782,7 +778,7 @@ impl Op<'_> {
         }
         self.put_stream(own, &extents, true)?;
         if len > 0 {
-            ino.set_dstream(len, blocks * self.bs());
+            self.set_data_stream(&mut ino, len, blocks * self.bs());
         } else {
             ino.fields.retain(|f| f.kind != X_DSTREAM);
         }

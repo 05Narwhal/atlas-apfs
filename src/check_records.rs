@@ -18,13 +18,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::bytes::{le_u16, le_u32, le_u64};
 use crate::records::{OBJ_ID_MASK, drec_name, name_text};
+use crate::write::encrypted::CRYPTO_SW_ID;
 use crate::write::files::ExtRef;
+use crate::write::fs::is_encrypted;
 use crate::write::hash;
 use crate::write::recs::{
-    I_BSD, I_FLAGS, INODE_HAS_FINDER_INFO, INODE_HAS_RSRC_FORK, INODE_IS_SPARSE,
-    INODE_NO_RSRC_FORK, Ino, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, T_DIR_REC, T_DSTREAM_ID,
-    T_FILE_EXTENT, T_INODE, T_SIBLING_LINK, T_SIBLING_MAP, T_XATTR, X_SPARSE_BYTES,
-    XATTR_DATA_EMBEDDED, XATTR_FILE_SYSTEM_OWNED, drec_sibling, parse_sibling_link,
+    FEXT_CRYPTO_ID_IS_TWEAK, I_BSD, I_FLAGS, INODE_HAS_FINDER_INFO, INODE_HAS_RSRC_FORK,
+    INODE_IS_SPARSE, INODE_NO_RSRC_FORK, Ino, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, T_CRYPTO_STATE,
+    T_DIR_REC, T_DSTREAM_ID, T_FILE_EXTENT, T_INODE, T_SIBLING_LINK, T_SIBLING_MAP, T_XATTR,
+    X_DSTREAM, X_SPARSE_BYTES, XATTR_DATA_EMBEDDED, XATTR_FILE_SYSTEM_OWNED, drec_sibling,
+    parse_sibling_link,
 };
 use crate::write::xattr::{FINDER_INFO, RESOURCE_FORK, SYMLINK_XATTR};
 
@@ -57,6 +60,50 @@ struct Stream {
 /// extent reference tree's. `snapshots`: the volume has snapshots, whose
 /// blocks the live tree does not account for (the extent counts are then
 /// not judged).
+/// What the records of an encrypted volume must say, from a volume macOS made:
+/// the software encryption record, every extent's data units numbered by the
+/// extent itself, and every data stream naming that record.
+fn check_encryption(fs: &[(Vec<u8>, Vec<u8>)], errors: &mut Vec<String>) {
+    let mut err = |s: String| {
+        if errors.len() < 200 {
+            errors.push(s);
+        }
+    };
+    let mut record = false;
+    for (k, v) in fs {
+        let w = le_u64(k, 0).unwrap_or(0);
+        let (id, ty) = (w & OBJ_ID_MASK, w >> 60);
+        if ty == u64::from(T_CRYPTO_STATE) && id == CRYPTO_SW_ID {
+            record = true;
+        } else if ty == u64::from(T_FILE_EXTENT) {
+            if le_u64(v, 0).is_none_or(|word| (word >> 56) & FEXT_CRYPTO_ID_IS_TWEAK == 0) {
+                err(format!(
+                    "stream {id}: an extent that does not say its crypto id numbers its data"
+                ));
+            }
+        } else if ty == u64::from(T_INODE) {
+            let stream = Ino::parse(v)
+                .ok()
+                .and_then(|i| i.field(X_DSTREAM).and_then(|f| le_u64(&f.data, 16)));
+            if stream.is_some_and(|crypto| crypto != CRYPTO_SW_ID) {
+                err(format!(
+                    "inode {id}: its data stream does not name the encryption record"
+                ));
+            }
+        } else if ty == u64::from(T_XATTR)
+            && le_u16(v, 0).unwrap_or(0) & XATTR_DATA_STREAM != 0
+            && le_u64(v, 28) != Some(CRYPTO_SW_ID)
+        {
+            err(format!(
+                "inode {id}: an attribute stream does not name the encryption record"
+            ));
+        }
+    }
+    if !record {
+        err("the encrypted volume has no software encryption record".into());
+    }
+}
+
 pub(crate) fn check_records(
     sb: &[u8],
     fs: &[(Vec<u8>, Vec<u8>)],
@@ -65,6 +112,9 @@ pub(crate) fn check_records(
     snapshots: bool,
     errors: &mut Vec<String>,
 ) {
+    if is_encrypted(sb) {
+        check_encryption(fs, errors);
+    }
     let mut err = |s: String| {
         if errors.len() < 200 {
             errors.push(s);

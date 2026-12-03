@@ -514,13 +514,9 @@ impl NodeCache {
     }
 }
 
-/// Reads and verifies one node, through the cache.
-pub(crate) fn read_node(blocks: &Blocks, paddr: u64, spec: &NodeSpec) -> Result<Arc<Node>> {
-    read_node_with(blocks, paddr, spec, None)
-}
-
-/// [`read_node`], decrypting the block with `cipher` when one is given.
-fn read_node_with(
+/// Reads and verifies one node, through the cache, decrypting the block with
+/// `cipher` when one is given.
+pub(crate) fn read_node_with(
     blocks: &Blocks,
     paddr: u64,
     spec: &NodeSpec,

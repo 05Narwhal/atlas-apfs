@@ -150,7 +150,41 @@ pub fn encrypt(built: &BuiltContainer, secrets: &Secrets) -> Vec<u8> {
         }
     }
 
-    // The volume keybag.
+    write_keybags(&mut image[bags as usize * BS..], bags, &uuid, secrets);
+
+    // The superblocks.
+    image[volume + 264..volume + 272].copy_from_slice(&0x8u64.to_le_bytes());
+    object::seal(&mut image[volume..volume + BS]);
+    for paddr in 0..blocks {
+        let block = &mut image[paddr * BS..(paddr + 1) * BS];
+        if &block[32..36] != b"NXSB" {
+            continue;
+        }
+        block[1264..1272].copy_from_slice(&0x4u64.to_le_bytes());
+        block[1296..1304].copy_from_slice(&(bags + 1).to_le_bytes());
+        block[1304..1312].copy_from_slice(&1u64.to_le_bytes());
+        object::seal(block);
+    }
+    image
+}
+
+/// Writes the volume keybag and then the container keybag of the volume
+/// `uuid` into the first two blocks of `at`, which will lie at block `bags` of
+/// the container whose UUID is [`NX_UUID`] unless [`write_keybags_for`] says
+/// another.
+pub(crate) fn write_keybags(at: &mut [u8], bags: u64, uuid: &[u8; 16], secrets: &Secrets) {
+    write_keybags_for(at, bags, &NX_UUID, uuid, secrets);
+}
+
+/// [`write_keybags`] for the container `container`.
+pub(crate) fn write_keybags_for(
+    at: &mut [u8],
+    bags: u64,
+    container: &[u8; 16],
+    uuid: &[u8; 16],
+    secrets: &Secrets,
+) {
+    let (volume_bag, container_bag) = at.split_at_mut(BS);
     let wrapped = |key: &[u8]| keywrap::wrap(key, &KEK).expect("wrap");
     let record = |who: &[u8; 16], secret: &str, salt: u8| {
         let salt = [salt; 16];
@@ -177,38 +211,21 @@ pub fn encrypt(built: &BuiltContainer, secrets: &Secrets) -> Vec<u8> {
         data.push(0);
         entries.push((USER, TAG_PASSPHRASE_HINT, data));
     }
-    write_keybag(&mut image, bags, &uuid, TYPE_VOLUME_KEYBAG, &entries);
+    volume_bag.copy_from_slice(&keybag_block(bags, uuid, TYPE_VOLUME_KEYBAG, &entries));
 
-    // The container keybag.
     let vek = keywrap::wrap(&KEK, &VEK).expect("wrap");
     let mut location = bags.to_le_bytes().to_vec();
     location.extend_from_slice(&1u64.to_le_bytes());
     let outer = [
-        (uuid, TAG_VOLUME_UNLOCK_RECORDS, location),
-        (uuid, TAG_VOLUME_KEY, encode::vek(&uuid, &vek)),
+        (*uuid, TAG_VOLUME_UNLOCK_RECORDS, location),
+        (*uuid, TAG_VOLUME_KEY, encode::vek(uuid, &vek)),
     ];
-    write_keybag(
-        &mut image,
+    container_bag[..BS].copy_from_slice(&keybag_block(
         bags + 1,
-        &NX_UUID,
+        container,
         TYPE_CONTAINER_KEYBAG,
         &outer,
-    );
-
-    // The superblocks.
-    image[volume + 264..volume + 272].copy_from_slice(&0x8u64.to_le_bytes());
-    object::seal(&mut image[volume..volume + BS]);
-    for paddr in 0..blocks {
-        let block = &mut image[paddr * BS..(paddr + 1) * BS];
-        if &block[32..36] != b"NXSB" {
-            continue;
-        }
-        block[1264..1272].copy_from_slice(&0x4u64.to_le_bytes());
-        block[1296..1304].copy_from_slice(&(bags + 1).to_le_bytes());
-        block[1304..1312].copy_from_slice(&1u64.to_le_bytes());
-        object::seal(block);
-    }
-    image
+    ));
 }
 
 /// Writes the keybag of `entries` into block `paddr`, encrypted with `uuid`.
@@ -219,6 +236,17 @@ pub(crate) fn write_keybag(
     kind: u32,
     entries: &[([u8; 16], u16, Vec<u8>)],
 ) {
+    let at = paddr as usize * BS;
+    image[at..at + BS].copy_from_slice(&keybag_block(paddr, uuid, kind, entries));
+}
+
+/// The block at `paddr` holding the keybag of `entries`, encrypted with `uuid`.
+fn keybag_block(
+    paddr: u64,
+    uuid: &[u8; 16],
+    kind: u32,
+    entries: &[([u8; 16], u16, Vec<u8>)],
+) -> Vec<u8> {
     let mut block = vec![0u8; BS];
     header(&mut block, 0, 1, kind, 0);
     let locker = locker(entries);
@@ -229,8 +257,7 @@ pub(crate) fn write_keybag(
         let unit = paddr * (BS as u64 / 512) + i as u64;
         xts.encrypt_with_tweak(atlas_luks::xts::tweak_of(unit), sector);
     }
-    let at = paddr as usize * BS;
-    image[at..at + BS].copy_from_slice(&block);
+    block
 }
 
 /// A `kb_locker_t` of `entries`.

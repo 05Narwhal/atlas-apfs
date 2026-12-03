@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use super::tx::{ContainerWriter, read_only};
 use super::volume::{Shared, VolumeWrite};
 use crate::bytes::le_u64;
-use crate::check::{CheckReport, check};
+use crate::check::{CheckReport, check_with};
+use crate::container::Container;
+use crate::crypt;
 use crate::volume::{ApfsSuperblock, check_features};
 use atlas_fs_core::error::Result;
 use atlas_fs_core::io::block::BlockTarget;
@@ -35,6 +37,9 @@ pub struct WriteVolume {
     /// `None` when the volume may be written; else the reason, in words the
     /// app shows as is.
     pub refusal: Option<String>,
+    /// The volume is encrypted and a password or recovery key makes it
+    /// writable ([`ApfsWrite::unlock`]); `refusal` says it needs one.
+    pub locked: bool,
 }
 
 /// An APFS container opened for writing.
@@ -51,29 +56,54 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> R
     let mut w = ContainerWriter::open(Arc::clone(&target))?;
     let mut volumes = Vec::new();
     let mut reserves = false;
-    for oid in w.fs_oids() {
+    // Read again for the keybags of an encrypted volume, when there is one.
+    let mut container = None;
+    for (slot, oid) in w.fs_oids().into_iter().enumerate() {
         let raw = w.volume_superblock(oid)?;
         reserves |= le_u64(&raw, SB_RESERVE).unwrap_or(1) != 0;
         let sb = ApfsSuperblock::parse(&raw, 0, w.xid());
-        volumes.push(match sb {
-            Ok(sb) => WriteVolume {
-                name: sb.name.clone(),
-                oid,
-                refusal: volume_refusal(&sb, &raw).map(str::to_owned),
-            },
-            Err(_) => WriteVolume {
+        let Ok(sb) = sb else {
+            volumes.push(WriteVolume {
                 name: String::new(),
                 oid,
                 refusal: Some("This volume cannot be read".into()),
-            },
+                locked: false,
+            });
+            continue;
+        };
+        let name = sb.name.clone();
+        let mut refusal = volume_refusal(&sb, &raw).map(str::to_owned);
+        let mut locked = false;
+        if refusal.is_none() && sb.encrypted() {
+            let container = match &container {
+                Some(container) => container,
+                None => container.insert(Container::open(target.clone())?),
+            };
+            match crypt::openable(container, sb, slot) {
+                Ok(()) => {
+                    locked = true;
+                    refusal = Some(LOCKED_REFUSAL.into());
+                }
+                Err(e) => refusal = Some(e.to_string()),
+            }
+        }
+        volumes.push(WriteVolume {
+            name,
+            oid,
+            refusal,
+            locked,
         });
     }
     // A volume that reserves blocks takes them out of what the others may use
     // (design §5.1); that accounting is not written, so nothing is written in
     // a container where any volume holds a reserve.
     if reserves {
-        for v in volumes.iter_mut().filter(|v| v.refusal.is_none()) {
+        for v in volumes
+            .iter_mut()
+            .filter(|v| v.refusal.is_none() || v.locked)
+        {
             v.refusal = Some(RESERVE_REFUSAL.into());
+            v.locked = false;
         }
     }
     Ok(ApfsWrite {
@@ -130,14 +160,13 @@ impl BlockTarget for NoWrite {
 /// `apfs_fs_reserve_block_count` in the volume superblock.
 const SB_RESERVE: usize = 72;
 const RESERVE_REFUSAL: &str = "A volume of this disk reserves space for itself: write it on a Mac";
+const LOCKED_REFUSAL: &str =
+    "This volume is encrypted: Disk Atlas needs its password to write to it";
 
 /// Why a volume may not be written, from its superblock (design §3).
 fn volume_refusal(sb: &ApfsSuperblock, raw: &[u8]) -> Option<&'static str> {
     // `apfs_incompatible_features` the writer knows how to keep correct.
     const NOT_WRITTEN: u64 = 0x4 | 0x10 | 0x100;
-    if sb.encrypted() {
-        return Some("Encrypted APFS volumes are read-only");
-    }
     if sb.incompatible & 0x20 != 0 {
         return Some("This is a Mac system volume: read-only");
     }
@@ -202,6 +231,34 @@ impl ApfsWrite {
         self.lock().commit(false).map(|_| ())
     }
 
+    /// Unlocks the encrypted volume `index` with its password or personal
+    /// recovery key and returns it writable; [`Self::volume`] then returns it
+    /// too, until the mount ends. Nothing is written by the unlock.
+    ///
+    /// Fails with [`atlas_fs_core::error::Error::WrongPassword`] for a secret
+    /// that opens nothing, and with the volume's refusal when it must stay
+    /// read-only.
+    pub fn unlock(&self, index: usize, secret: &str) -> Result<Arc<VolumeWrite>> {
+        let v = self
+            .volumes
+            .get(index)
+            .ok_or_else(|| read_only("There is no such volume"))?;
+        if !v.locked {
+            return Err(match &v.refusal {
+                Some(r) => read_only_owned(r),
+                None => atlas_fs_core::error::Error::unsupported("this volume is not encrypted"),
+            });
+        }
+        {
+            // Held across the key derivation: no commit moves the checkpoint
+            // under the read.
+            let mut w = self.lock();
+            let cipher = crypt::cipher_of(self.target_as_source(), index, secret)?;
+            w.unlock(v.oid, cipher)?;
+        }
+        self.volume(index)
+    }
+
     /// The volume number `index` (see [`Self::volumes`]) as a file system
     /// that can be written. A volume the container refuses says why.
     pub fn volume(&self, index: usize) -> Result<Arc<VolumeWrite>> {
@@ -226,9 +283,11 @@ impl ApfsWrite {
         }
     }
 
-    /// Runs our checker on the container as it is on the disk now.
+    /// Runs our checker on the container as it is on the disk now. The files
+    /// of a volume that is still locked are not checked, which the report says.
     pub fn check(&self) -> Result<CheckReport> {
-        check(self.target_as_source())
+        let keys = self.lock().keys();
+        check_with(self.target_as_source(), &keys)
     }
 
     fn target_as_source(&self) -> Arc<dyn atlas_fs_core::io::block::BlockSource> {
@@ -244,6 +303,7 @@ impl ApfsWrite {
         match self.volumes.get(index) {
             Some(v) => match &v.refusal {
                 None => Ok(()),
+                Some(_) if v.locked && self.lock().key(v.oid).is_some() => Ok(()),
                 Some(r) => Err(read_only_owned(r)),
             },
             None => Err(read_only("There is no such volume")),
@@ -428,14 +488,13 @@ mod tests {
             volume_refusal(&sb, &r)
         };
         assert_eq!(refusal(&|_| {}), None);
-        // Encrypted: `APFS_FS_UNENCRYPTED` clear.
+        // Encrypted (`APFS_FS_UNENCRYPTED` clear) is no refusal of its own:
+        // the volume is locked until its password makes it writable.
         assert_eq!(
             refusal(&|r| r[264..272].copy_from_slice(&0u64.to_le_bytes())),
-            Some("Encrypted APFS volumes are read-only")
+            None
         );
         // Sealed, a system role, the backup role, a feature not written, an unknown one.
-        let unenc = |r: &mut Vec<u8>| r[264..272].copy_from_slice(&1u64.to_le_bytes());
-        let _ = unenc;
         assert!(refusal(&|r| r[56..64].copy_from_slice(&0x20u64.to_le_bytes())).is_some());
         assert_eq!(
             refusal(&|r| r[964..966].copy_from_slice(&0x180u16.to_le_bytes())),

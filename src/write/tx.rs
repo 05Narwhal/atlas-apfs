@@ -37,6 +37,7 @@ use super::omap::OmapWriter;
 use super::spaceman::{BlockWrite, SpaceError, SpacemanWriter};
 use crate::bytes::{le_u32, le_u64};
 use crate::container::{Blocks, Container};
+use crate::crypt::VolumeCipher;
 use crate::object::{self, ObjHeader, TYPE_BTREE, TYPE_BTREE_NODE, TYPE_FS, TYPE_NX_SUPERBLOCK};
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
@@ -109,6 +110,8 @@ pub(crate) struct ContainerWriter {
     poisoned: bool,
     /// Volumes changed in the open transaction (design §4.1).
     vols: BTreeMap<u64, VolState>,
+    /// The ciphers of the encrypted volumes unlocked for writing, by oid.
+    keys: BTreeMap<u64, Arc<VolumeCipher>>,
 }
 
 /// The services trees and the object map use, over the writer's parts.
@@ -306,6 +309,14 @@ impl ContainerWriter {
             rings.data_base,
             rings.data_base + u64::from(rings.data_blocks),
         );
+        // The keys of an encrypted container: never handed out, never given
+        // back. A map that calls one of their blocks free is damaged.
+        let (ranges, _) = crate::crypt::key_ranges(&blocks, container.superblock.keylocker, &uuid);
+        for (start, len) in ranges {
+            sm.require_used_run(&blocks, start, len)
+                .map_err(|e| space_err(e, true))?;
+            sm.reserve(start, start.saturating_add(len));
+        }
         let omap_paddr = le_u64(&newest.sb, checkpoint::SB_OMAP_OID).unwrap_or(0);
         let omap = {
             let mut touched = false;
@@ -336,7 +347,40 @@ impl ContainerWriter {
             tx: None,
             poisoned: false,
             vols: BTreeMap::new(),
+            keys: BTreeMap::new(),
         })
+    }
+
+    /// Takes the cipher the encrypted volume `oid` was unlocked with, once the
+    /// writer has opened the volume with it. Nothing is written.
+    pub(crate) fn unlock(&mut self, oid: u64, cipher: Arc<VolumeCipher>) -> Result<()> {
+        let sb = self.volume_superblock(oid)?;
+        let xid = self.tx.as_ref().map_or(self.newest.xid, |t| t.xid);
+        let mut touched = false;
+        let mut meta = 0;
+        let mut io = Io {
+            sm: &mut self.sm,
+            blocks: &self.blocks,
+            xid,
+            next_oid: &mut self.next_oid,
+            touched: &mut touched,
+            meta_blocks: &mut meta,
+            staged: &BTreeMap::new(),
+            delta: None,
+        };
+        VolState::load(&mut io, oid, sb, Some(Arc::clone(&cipher)))?;
+        self.keys.insert(oid, cipher);
+        Ok(())
+    }
+
+    /// The cipher of the volume `oid`, if it was unlocked.
+    pub(crate) fn key(&self, oid: u64) -> Option<Arc<VolumeCipher>> {
+        self.keys.get(&oid).cloned()
+    }
+
+    /// Every unlocked volume's cipher, by oid.
+    pub(crate) fn keys(&self) -> BTreeMap<u64, Arc<VolumeCipher>> {
+        self.keys.clone()
     }
 
     pub(crate) fn blocks(&self) -> &Arc<Blocks> {
@@ -396,7 +440,8 @@ impl ContainerWriter {
     /// container is read again from the disk, which is the last checkpoint.
     /// Also clears a poisoned writer.
     pub(crate) fn abort(&mut self) -> Result<()> {
-        let fresh = Self::open(Arc::clone(&self.target))?;
+        let mut fresh = Self::open(Arc::clone(&self.target))?;
+        fresh.keys = std::mem::take(&mut self.keys);
         *self = fresh;
         Ok(())
     }
@@ -480,6 +525,7 @@ impl ContainerWriter {
         let xid = self.begin()?;
         if !self.vols.contains_key(&oid) {
             let sb = self.volume_superblock(oid)?;
+            let cipher = self.key(oid);
             let tx = self.tx.as_mut().ok_or_else(|| corrupt("no transaction"))?;
             let mut io = Io {
                 sm: &mut self.sm,
@@ -491,7 +537,7 @@ impl ContainerWriter {
                 staged: &tx.volumes,
                 delta: None,
             };
-            let v = VolState::load(&mut io, oid, sb)?;
+            let v = VolState::load(&mut io, oid, sb, cipher)?;
             self.vols.insert(oid, v);
         }
         let tx = self.tx.as_mut().ok_or_else(|| corrupt("no transaction"))?;

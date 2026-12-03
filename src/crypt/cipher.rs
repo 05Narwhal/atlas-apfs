@@ -40,6 +40,22 @@ impl VolumeCipher {
         block.checked_mul(self.per_block)
     }
 
+    /// Encrypts `data`, whole blocks that will lie at block `paddr` and are
+    /// numbered by that address (a tree node; file data when it is first
+    /// written). `false`, with `data` unchanged, past the end of the numbering.
+    #[must_use]
+    pub fn encrypt_at(&self, paddr: u64, data: &mut [u8]) -> bool {
+        let units = u64::try_from(data.len().div_ceil(UNIT)).unwrap_or(u64::MAX);
+        let Some(first) = self
+            .first_unit(paddr)
+            .filter(|first| first.checked_add(units).is_some())
+        else {
+            return false;
+        };
+        self.encrypt(first, data);
+        true
+    }
+
     /// Decrypts `data`, whole 512-byte units starting with unit `first`.
     pub fn decrypt(&self, first: u64, data: &mut [u8]) {
         let mut unit = first;
@@ -50,10 +66,6 @@ impl VolumeCipher {
     }
 
     /// The inverse of [`Self::decrypt`].
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "the tests build volumes with it; the writer will")
-    )]
     pub fn encrypt(&self, first: u64, data: &mut [u8]) {
         let mut unit = first;
         for sector in data.chunks_mut(UNIT) {

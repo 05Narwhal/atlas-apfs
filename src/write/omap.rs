@@ -27,7 +27,7 @@ use super::spaceman::BlockWrite;
 use crate::btree::Layout;
 use crate::bytes::{le_u32, le_u64};
 use crate::object::{self, OBJ_PHYSICAL, TYPE_BTREE, TYPE_OMAP, TYPE_OMAP_TREE};
-use crate::omap::{Mapping, OMAP_VAL_DELETED};
+use crate::omap::{Mapping, OMAP_VAL_DELETED, OMAP_VAL_ENCRYPTED};
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 
 const OM_FLAGS: usize = 32;
@@ -76,6 +76,7 @@ pub(crate) fn tree_config() -> Config {
         subtype: TYPE_OMAP_TREE,
         cmp,
         structure: "object map tree",
+        cipher: None,
     }
 }
 
@@ -414,9 +415,10 @@ impl OmapWriter {
 }
 
 impl VirtualMap for OmapWriter {
-    fn resolve(&mut self, io: &mut dyn BlockIo, oid: u64) -> Result<u64> {
+    fn resolve(&mut self, io: &mut dyn BlockIo, oid: u64) -> Result<(u64, u32)> {
         let xid = io.xid();
-        self.lookup(io, oid, xid)?.map(|m| m.paddr).ok_or_else(|| {
+        let found = self.lookup(io, oid, xid)?.map(|m| (m.paddr, m.flags));
+        found.ok_or_else(|| {
             Error::Corrupt(Corruption::new(
                 STRUCTURE,
                 Location::Object(oid),
@@ -425,14 +427,16 @@ impl VirtualMap for OmapWriter {
         })
     }
 
-    fn remap(&mut self, io: &mut dyn BlockIo, oid: u64, paddr: u64) -> Result<()> {
+    fn remap(&mut self, io: &mut dyn BlockIo, oid: u64, paddr: u64, encrypted: bool) -> Result<()> {
         // A changed object keeps its flags and size; a new one is a plain
-        // block-sized object.
+        // block-sized object. Either way the mapping says when the block is
+        // written encrypted.
         let (flags, size) = match self.newest(io, oid)? {
             Some(e) if !e.deleted() => (e.flags, e.size),
             _ => (0, self.block_size),
         };
-        self.remap_with(io, oid, paddr, flags, size)
+        let encrypted = if encrypted { OMAP_VAL_ENCRYPTED } else { 0 };
+        self.remap_with(io, oid, paddr, flags | encrypted, size)
     }
 
     fn unmap(&mut self, io: &mut dyn BlockIo, oid: u64) -> Result<()> {

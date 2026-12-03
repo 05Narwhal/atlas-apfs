@@ -23,13 +23,15 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use super::btree::{Config, Ctx, KeyCmp, PutMode, Rec, TreeWriter, VirtualMap};
+use super::encrypted::CRYPTO_SW_ID;
 use super::hash::{self, NameRules};
 use super::omap::OmapWriter;
 use super::recs::*;
 use super::spaceman::Extent;
 use super::tx::{BlockDelta, Io};
 use crate::btree::Layout;
-use crate::bytes::{le_u32, le_u64};
+use crate::bytes::{le_u16, le_u32, le_u64};
+use crate::crypt::VolumeCipher;
 use crate::object::{OBJ_PHYSICAL, TYPE_FSTREE};
 use crate::records::{DT_DIR, DT_REG, OBJ_ID_MASK};
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
@@ -71,6 +73,40 @@ fn bad(what: &'static str) -> Error {
     ))
 }
 
+const LOCKED: &str = "This volume is locked: unlock it to write to it";
+const NO_CRYPTO_RECORD: &str =
+    "This encrypted volume has no encryption record Disk Atlas knows: write it on a Mac";
+
+/// Offset of `apfs_fs_flags` in the volume superblock.
+const SB_FS_FLAGS: usize = 264;
+/// `APFS_FS_UNENCRYPTED`.
+const FS_UNENCRYPTED: u64 = 0x1;
+
+/// True when the volume superblock `sb` does not say it is unencrypted.
+pub(crate) fn is_encrypted(sb: &[u8]) -> bool {
+    le_u64(sb, SB_FS_FLAGS).is_none_or(|flags| flags & FS_UNENCRYPTED == 0)
+}
+
+/// What writing an unlocked encrypted volume needs.
+pub(crate) struct VolCrypt {
+    /// The cipher the volume was unlocked with.
+    pub cipher: Arc<VolumeCipher>,
+    /// The protection class new files get: the one in the volume's
+    /// software encryption record.
+    pub class: u32,
+}
+
+/// The protection class of the software encryption record `value`
+/// (`j_crypto_val_t`: a reference count, then the wrapped state with its major
+/// version, class and wrapped-key length). `None` for a record of another
+/// version, with a key of its own, or without a class.
+fn software_class(value: &[u8]) -> Option<u32> {
+    let major = le_u16(value, 4)?;
+    let class = le_u32(value, 12)?;
+    let key_len = le_u16(value, 22)?;
+    (major == 5 && key_len == 0 && class & 0x1F != 0).then_some(class)
+}
+
 /// One volume under change.
 pub(crate) struct VolState {
     pub oid: u64,
@@ -84,6 +120,8 @@ pub(crate) struct VolState {
     /// Tree changes made so far (an operation that fails after the first
     /// one cannot be undone: the transaction is dropped).
     pub mutations: u64,
+    /// Set for an encrypted volume that was unlocked for writing.
+    pub crypt: Option<VolCrypt>,
 }
 
 /// Offsets of `apfs_modified_by[8]` (48 bytes each: id, time, last xid).
@@ -123,7 +161,7 @@ pub(crate) fn rules_of(sb: &[u8]) -> NameRules {
     }
 }
 
-pub(crate) fn fs_config(rules: NameRules) -> Config {
+pub(crate) fn fs_config(rules: NameRules, cipher: Option<Arc<VolumeCipher>>) -> Config {
     Config {
         layout: Layout::Variable,
         virtual_tree: true,
@@ -131,6 +169,7 @@ pub(crate) fn fs_config(rules: NameRules) -> Config {
         subtype: TYPE_FSTREE,
         cmp: fs_comparator(rules),
         structure: "file-system tree",
+        cipher,
     }
 }
 
@@ -145,12 +184,25 @@ pub(crate) fn extref_config() -> Config {
         subtype: SUBTYPE_EXTENTREF,
         cmp,
         structure: "extent reference tree",
+        cipher: None,
     }
 }
 
 impl VolState {
-    /// Opens the volume whose superblock is `sb`.
-    pub(crate) fn load(io: &mut Io<'_>, oid: u64, sb: Vec<u8>) -> Result<Self> {
+    /// Opens the volume whose superblock is `sb`. An encrypted one needs the
+    /// `cipher` it was unlocked with: without it nothing of it is read as a
+    /// tree, let alone written.
+    pub(crate) fn load(
+        io: &mut Io<'_>,
+        oid: u64,
+        sb: Vec<u8>,
+        cipher: Option<Arc<VolumeCipher>>,
+    ) -> Result<Self> {
+        let cipher = match (is_encrypted(&sb), cipher) {
+            (false, _) => None,
+            (true, Some(cipher)) => Some(cipher),
+            (true, None) => return Err(super::tx::read_only(LOCKED)),
+        };
         let rules = rules_of(&sb);
         let omap_paddr = le_u64(&sb, SB_OMAP_OID).unwrap_or(0);
         let mut omap = OmapWriter::open(io, omap_paddr)?;
@@ -161,7 +213,7 @@ impl VolState {
             };
             TreeWriter::open(
                 &mut ctx,
-                fs_config(rules),
+                fs_config(rules, cipher.clone()),
                 le_u64(&sb, SB_ROOT_TREE_OID).unwrap_or(0),
             )?
         };
@@ -175,6 +227,32 @@ impl VolState {
             let mut ctx = Ctx { io, map: None };
             TreeWriter::open(&mut ctx, extref_config(), extref_root)?
         };
+        let crypt = match cipher {
+            Some(cipher) => {
+                let mut ctx = Ctx {
+                    io,
+                    map: Some(&mut omap as &mut dyn VirtualMap),
+                };
+                let mut fs = fs;
+                let record = fs.get(&mut ctx, &key(CRYPTO_SW_ID, T_CRYPTO_STATE))?;
+                let class = record
+                    .as_deref()
+                    .and_then(software_class)
+                    .ok_or_else(|| super::tx::read_only(NO_CRYPTO_RECORD))?;
+                return Ok(Self {
+                    oid,
+                    sb,
+                    omap,
+                    fs,
+                    extref,
+                    rules,
+                    delta: BlockDelta::default(),
+                    mutations: 0,
+                    crypt: Some(VolCrypt { cipher, class }),
+                });
+            }
+            None => None,
+        };
         Ok(Self {
             oid,
             sb,
@@ -184,6 +262,7 @@ impl VolState {
             rules,
             delta: BlockDelta::default(),
             mutations: 0,
+            crypt,
         })
     }
 

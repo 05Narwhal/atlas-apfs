@@ -21,14 +21,47 @@ mod cipher;
 mod der;
 mod keybag;
 mod keywrap;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "the fuzz target uses a part"))]
 pub(crate) mod testkit;
 #[cfg(test)]
 mod tests;
 mod unlock;
 
+use crate::bytes::le_u64;
+use crate::container::Blocks;
+
 pub(crate) use cipher::{UNIT, VolumeCipher};
-pub(crate) use unlock::locked;
+pub(crate) use unlock::{cipher_of, locked, openable};
+
+/// The blocks that hold a container's keys, as (first block, count): the
+/// container keybag at `keylocker` (`nx_keylocker`) and each volume keybag it
+/// names. The writer never takes or frees them. The second value is false when
+/// the container keybag could not be read (only the first range is known).
+pub(crate) fn key_ranges(
+    blocks: &Blocks,
+    keylocker: (u64, u64),
+    uuid: &[u8; 16],
+) -> (Vec<(u64, u64)>, bool) {
+    let (paddr, count) = keylocker;
+    if paddr == 0 || count == 0 {
+        return (Vec::new(), true);
+    }
+    let mut ranges = vec![(paddr, count)];
+    let Ok(bag) = keybag::Keybag::read(blocks, paddr, count, uuid, keybag::TYPE_CONTAINER_KEYBAG)
+    else {
+        return (ranges, false);
+    };
+    for entry in &bag.entries {
+        if entry.tag == keybag::TAG_VOLUME_UNLOCK_RECORDS
+            && let (Some(start), Some(len)) = (le_u64(&entry.data, 0), le_u64(&entry.data, 8))
+            && len != 0
+        {
+            ranges.push((start, len));
+        }
+    }
+    (ranges, true)
+}
 
 /// Entry points for the keybag fuzz target.
 #[doc(hidden)]

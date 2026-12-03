@@ -209,8 +209,7 @@ impl Op<'_> {
                         c = next;
                     }
                 }
-                self.target
-                    .write_at((e.paddr + b) * bs, &buf[..(n * bs) as usize])?;
+                self.write_blocks(e.paddr + b, &mut buf[..(n * bs) as usize])?;
                 if progress(done).is_break() {
                     return Err(Error::Cancelled);
                 }
@@ -265,7 +264,7 @@ impl Op<'_> {
         let id = self.new_id()?;
         let hole_blocks: u64 = plan.holes.iter().map(|h| h.1 - h.0).sum();
         let (uid, gid, mode) = owner.unwrap_or((pino.u32_at(I_OWNER), pino.u32_at(I_GROUP), 0o644));
-        let mut ino = NewInode {
+        let mut ino = self.new_file_inode(&NewInode {
             parent: parent.0,
             id,
             name,
@@ -276,8 +275,7 @@ impl Op<'_> {
             internal_flags: if hole_blocks > 0 { INODE_IS_SPARSE } else { 0 },
             nlink: 1,
             dstream: (len > 0).then_some((len, plan.total * bs)),
-        }
-        .build();
+        });
         if hole_blocks > 0 {
             ino.set_field(Field {
                 kind: X_SPARSE_BYTES,
@@ -287,11 +285,8 @@ impl Op<'_> {
         }
         self.put_inode(id, &ino, PutMode::Insert)?;
         for (logical, flen, paddr) in &records {
-            self.fs_put(
-                &extent_key(id, *logical),
-                &extent_value(*flen, *paddr),
-                PutMode::Insert,
-            )?;
+            let value = self.extent_value(*flen, *paddr);
+            self.fs_put(&extent_key(id, *logical), &value, PutMode::Insert)?;
         }
         for e in &extents {
             self.extref_add(e.paddr, e.count, id)?;

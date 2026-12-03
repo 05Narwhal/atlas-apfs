@@ -24,8 +24,8 @@ fn free_blocks(w: &mut ContainerWriter) -> u64 {
 }
 
 fn setup() -> (Arc<Sparse>, ContainerWriter, NodeId, NodeId) {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let d = mkdir(&mut w, NodeId(ROOT_ID), "d").unwrap();
     let a = put(&mut w, d, "a", &pattern(150_000, 3)).unwrap();
     w.commit(false).unwrap();
@@ -298,8 +298,8 @@ fn an_extent_record_outside_the_container_is_refused() {
 #[test]
 #[ignore = "a timing: prints the numbers"]
 fn timing_a_clone_against_a_copy() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let root = NodeId(ROOT_ID);
     let bs = 4096u64;
     // 4,096 records: a data block, a hole, a data block, a hole, ...
@@ -382,4 +382,18 @@ fn an_extent_without_a_record_on_a_volume_without_snapshots_is_damage() {
     assert!(w.operate(1026, NOW, |op| op.remove(a)).is_err());
     w.abort().unwrap();
     checked(&t);
+}
+
+/// The tests above, again on the encrypted volume.
+#[test]
+fn on_an_encrypted_volume() {
+    crate::write::fs::tests::on_encrypted(&[
+        a_clone_shares_the_blocks_and_reads_back,
+        removing_the_source_then_the_clone_frees_the_blocks_once,
+        overwriting_either_side_leaves_the_other_alone,
+        a_chain_of_clones_and_a_partial_release_keep_every_count,
+        attributes_streams_holes_and_empty_files_are_cloned,
+        what_cannot_be_cloned_is_refused_and_nothing_changes,
+        the_flags_say_who_was_cloned,
+    ]);
 }

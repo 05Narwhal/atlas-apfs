@@ -13,8 +13,8 @@ const NOW: u64 = 1_700_000_000_000_000_000;
 #[test]
 #[ignore = "prints the fixture's records"]
 fn dump_the_fixture() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     w.operate(1026, NOW, |op| {
         op.fs_scan(&[0; 8], &mut |r| {
             println!(
@@ -44,19 +44,83 @@ fn dump_the_fixture() {
 
 use atlas_fs_core::fs::{FileSystem, VolumeState};
 
+thread_local! {
+    static ENCRYPTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `tests` with [`fixture`] giving the encrypted volume.
+pub(crate) fn on_encrypted(tests: &[fn()]) {
+    ENCRYPTED.with(|e| e.set(true));
+    for test in tests {
+        test();
+    }
+    ENCRYPTED.with(|e| e.set(false));
+}
+
+fn is_on_encrypted() -> bool {
+    ENCRYPTED.with(std::cell::Cell::get)
+}
+
+fn secrets() -> crate::crypt::testkit::Secrets {
+    crate::crypt::testkit::Secrets::default()
+}
+
+/// The volume the tests start from: `mkapfs`'s, or inside [`on_encrypted`]
+/// the encrypted one made of it.
+pub(crate) fn fixture() -> Arc<Sparse> {
+    if is_on_encrypted() {
+        crate::write::encrypted_testkit::encrypted_fixture(&secrets())
+    } else {
+        Sparse::fixture()
+    }
+}
+
+fn keys(t: &Arc<Sparse>) -> std::collections::BTreeMap<u64, Arc<crate::crypt::VolumeCipher>> {
+    let mut keys = std::collections::BTreeMap::new();
+    if is_on_encrypted() {
+        let cipher = crate::crypt::cipher_of(t.clone(), 0, &secrets().password).unwrap();
+        keys.insert(1026, cipher);
+    }
+    keys
+}
+
+/// The writer on `t`, with the volume unlocked.
+pub(crate) fn open(t: &Arc<Sparse>) -> ContainerWriter {
+    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    for (oid, cipher) in keys(t) {
+        w.unlock(oid, cipher).unwrap();
+    }
+    w
+}
+
+/// [`crate::mount_writable`] on `t`, with the volume unlocked.
+pub(crate) fn mount_unlocked(t: &Arc<Sparse>) -> crate::ApfsWrite {
+    let w = crate::mount_writable(t.clone(), crate::WriteOptions::default()).unwrap();
+    if is_on_encrypted() {
+        w.unlock(0, &secrets().password).unwrap();
+    }
+    w
+}
+
 /// The reader's view of the volume after the writes: its file system.
 pub(crate) fn reader_fs(t: &Arc<Sparse>) -> Arc<dyn FileSystem> {
     for v in crate::mount(t.clone()).unwrap() {
-        if let VolumeState::Ready(fs) = v.state {
-            return fs;
+        match v.state {
+            VolumeState::Ready(fs) => return fs,
+            VolumeState::Locked(locked) => return locked.unlock(&secrets().password).unwrap(),
+            _ => {}
         }
     }
     panic!("no volume");
 }
 
+pub(crate) fn report(t: &Arc<Sparse>) -> crate::check::CheckReport {
+    crate::check::check_with(t.clone(), &keys(t)).unwrap()
+}
+
 pub(crate) fn checked(t: &Arc<Sparse>) {
-    let r = crate::check::check(t.clone()).unwrap();
-    assert!(r.is_clean(), "{:?}", r.errors);
+    let r = report(t);
+    assert!(r.is_clean(), "{:?} {:?}", r.errors, r.unchecked);
 }
 
 pub(crate) fn out_dir() -> std::path::PathBuf {
@@ -65,10 +129,24 @@ pub(crate) fn out_dir() -> std::path::PathBuf {
     d
 }
 
+/// The operations again, on the encrypted volume.
+#[test]
+fn on_an_encrypted_volume() {
+    crate::write::fs::tests::on_encrypted(&[
+        files_are_created_read_back_overwritten_renamed_and_removed,
+        a_cancelled_copy_leaves_nothing_behind,
+        names_and_moves_are_checked_before_anything_changes,
+        a_big_folder_splits_and_shrinks_and_every_file_is_still_there,
+        checkpoints_with_changing_run_lengths_wrap_and_leave_gaps_and_stay_valid,
+        what_the_writer_does_not_know_is_kept_when_an_object_is_rewritten,
+        a_folder_that_keeps_directory_statistics_is_not_changed_in_or_below,
+    ]);
+}
+
 #[test]
 fn folders_are_created_and_read_back() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let mut ids = Vec::new();
     for name in ["Docs", "docs2", "Caf\u{e9}"] {
         let id = w
@@ -100,8 +178,8 @@ fn folders_are_created_and_read_back() {
 #[test]
 #[ignore = "needs apfsck in WSL"]
 fn real_folders() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     for name in ["Docs", "docs2", "Caf\u{e9}", "A", "B"] {
         w.operate(1026, NOW, |op| {
             op.create_dir(NodeId(ROOT_ID), name, None, &NewTimes::default())
@@ -118,8 +196,8 @@ fn real_folders() {
 fn real_oracle_notices_wrong_counters_and_hashes() {
     // A control: the checker must complain when a counter or a hash is wrong,
     // or its silence on the other tests means nothing.
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     w.operate(1026, NOW, |op| {
         op.create_dir(NodeId(ROOT_ID), "A", None, &NewTimes::default())?;
         op.sb_add(SB_NUM_DIRS, 5);
@@ -135,8 +213,8 @@ fn real_oracle_notices_wrong_counters_and_hashes() {
     );
     println!("{out}");
 
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     w.operate(1026, NOW, |op| {
         // A name whose hash was made without the fold the volume needs.
         let k = {
@@ -202,8 +280,8 @@ pub(crate) fn mkdir(w: &mut ContainerWriter, parent: NodeId, name: &str) -> Resu
 
 #[test]
 fn files_are_created_read_back_overwritten_renamed_and_removed() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let free0 = w.free_blocks();
     let root = NodeId(ROOT_ID);
     let sizes = [0usize, 1, 4095, 4096, 4097, 100_000, 3 << 20];
@@ -261,8 +339,8 @@ fn files_are_created_read_back_overwritten_renamed_and_removed() {
 
 #[test]
 fn a_cancelled_copy_leaves_nothing_behind() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let free0 = w.free_blocks();
     let data = pattern(5 << 20, 1);
     let e = w.operate(1026, NOW, |op| {
@@ -311,8 +389,8 @@ fn a_cancelled_copy_leaves_nothing_behind() {
 
 #[test]
 fn names_and_moves_are_checked_before_anything_changes() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let root = NodeId(ROOT_ID);
     let a = mkdir(&mut w, root, "A").unwrap();
     let b = mkdir(&mut w, a, "B").unwrap();
@@ -356,8 +434,8 @@ fn names_and_moves_are_checked_before_anything_changes() {
 #[test]
 #[ignore = "needs apfsck in WSL"]
 fn real_files() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let root = NodeId(ROOT_ID);
     let d = mkdir(&mut w, root, "dir").unwrap();
     let mut ids = Vec::new();
@@ -433,8 +511,8 @@ fn real_names_on_both_kinds_of_container() {
     let mut bad = Vec::new();
     let mut refused = 0;
     for (i, name) in TRICKY.iter().enumerate() {
-        let t = Sparse::fixture();
-        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let mut w = crate::write::fs::tests::open(&t);
         match mkdir(&mut w, NodeId(ROOT_ID), name) {
             Err(Error::InvalidName { .. }) => {
                 refused += 1;
@@ -515,8 +593,8 @@ fn real_fold_variants() {
         let mut ok = Vec::new();
         for (v, vn) in hash::test_variant::NAMES.iter().enumerate() {
             hash::test_variant::set(Some(v as u8));
-            let t = Sparse::fixture();
-            let mut w = ContainerWriter::open(t.clone()).unwrap();
+            let t = crate::write::fs::tests::fixture();
+            let mut w = crate::write::fs::tests::open(&t);
             let made = mkdir(&mut w, NodeId(ROOT_ID), name);
             hash::test_variant::set(None);
             if made.is_err() {
@@ -541,8 +619,8 @@ mod the_checker_notices {
     use super::*;
 
     fn errors_after(f: impl FnOnce(&mut Op<'_>) -> Result<()>) -> Vec<String> {
-        let t = Sparse::fixture();
-        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let mut w = crate::write::fs::tests::open(&t);
         let root = NodeId(ROOT_ID);
         w.operate(1026, NOW, |op| {
             op.create_file(
@@ -612,8 +690,8 @@ fn long_name(i: usize, pad: usize) -> String {
 
 #[test]
 fn a_big_folder_splits_and_shrinks_and_every_file_is_still_there() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let root = NodeId(ROOT_ID);
     let dir = mkdir(&mut w, root, "big").unwrap();
     let mut ids = Vec::new();
@@ -706,7 +784,7 @@ fn real_big_folder_on_both_kinds_of_container() {
 
 #[test]
 fn a_tree_with_a_flag_this_writer_does_not_know_is_refused() {
-    let t = Sparse::fixture();
+    let t = crate::write::fs::tests::fixture();
     // The file-system tree's root: a B-tree root of subtype 0xE.
     let root = (0..300u64)
         .find(|&b| {
@@ -719,7 +797,7 @@ fn a_tree_with_a_flag_this_writer_does_not_know_is_refused() {
     blk[at..at + 4].copy_from_slice(&(0x200u32 | 0x40 | 0x10 | 0x4).to_le_bytes());
     crate::object::seal(&mut blk);
     t.set_block(root, &blk);
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let mut w = crate::write::fs::tests::open(&t);
     let e = mkdir(&mut w, NodeId(ROOT_ID), "x");
     assert!(
         matches!(&e, Err(Error::ReadOnly { reason }) if reason.contains("newer macOS")),
@@ -733,6 +811,30 @@ mod crash_cuts {
 
     type Prepare = fn(&mut ContainerWriter) -> Vec<NodeId>;
     type Change = fn(&mut ContainerWriter, &[NodeId]);
+
+    /// Every cut above, again on the encrypted volume.
+    #[test]
+    fn on_an_encrypted_volume() {
+        crate::write::fs::tests::on_encrypted(&[
+            creating_a_file,
+            creating_a_folder,
+            removing_a_file,
+            renaming_and_moving,
+            overwriting,
+            changes_on_a_volume_with_a_snapshot,
+            cloning_and_changing_clones,
+            linking_a_second_name,
+            linking_a_third_name,
+            removing_the_primary_name_of_two,
+            removing_the_last_name,
+            creating_a_symbolic_link,
+            writing_a_small_attribute,
+            writing_a_stream_attribute_and_a_resource_fork,
+            replacing_and_removing_attributes,
+            creating_a_sparse_file,
+            a_second_transaction_leaves_the_first_one_intact,
+        ]);
+    }
 
     fn base_state(w: &mut ContainerWriter) -> Vec<NodeId> {
         let root = NodeId(ROOT_ID);
@@ -794,8 +896,8 @@ mod crash_cuts {
     }
 
     fn cuts_with(prepare: Prepare, change: Change, apfsck: Option<&str>) {
-        let t = Sparse::fixture();
-        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let mut w = crate::write::fs::tests::open(&t);
         let ids = prepare(&mut w);
         w.commit(true).unwrap();
         let before = t.snapshot();
@@ -815,14 +917,14 @@ mod crash_cuts {
                 "cut {cut}: neither state:\n{state}"
             );
             saw_new |= state == new;
-            let r = crate::check::check(c.clone()).unwrap();
+            let r = report(&c);
             assert!(r.is_clean(), "cut {cut}: {:?}", r.errors);
             if let Some(tag) = apfsck {
                 let out = c.apfsck_in_wsl(&format!("a4-cut-{tag}-{cut}.img"));
                 assert_eq!(out, "", "apfsck at cut {cut} of {tag}");
             }
             // The cut disk takes the same change again.
-            let mut w2 = ContainerWriter::open(c.clone()).unwrap();
+            let mut w2 = crate::write::fs::tests::open(&c);
             if state == old {
                 change(&mut w2, &ids);
                 w2.commit(false).unwrap();
@@ -1180,8 +1282,8 @@ mod crash_cuts {
     /// first one committed (the `fresh` flags of every tree end with it).
     #[test]
     fn a_second_transaction_leaves_the_first_one_intact() {
-        let t = Sparse::fixture();
-        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let mut w = crate::write::fs::tests::open(&t);
         base_state(&mut w);
         let before = t.snapshot();
         let old = listing(&t);
@@ -1350,8 +1452,8 @@ mod crash_cuts {
 fn checkpoints_with_changing_run_lengths_wrap_and_leave_gaps_and_stay_valid() {
     // Many separate frees in one transaction make the main free queue grow a
     // node, so a checkpoint's data run gets longer (6 blocks, not 4).
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let root = NodeId(ROOT_ID);
     let mut lens = std::collections::BTreeSet::new();
     let mut jumped = false;
@@ -1406,7 +1508,7 @@ fn checkpoints_with_changing_run_lengths_wrap_and_leave_gaps_and_stay_valid() {
     if std::env::var_os("ATLAS_APFS_APFSCK").is_some() {
         assert_eq!(t.apfsck_in_wsl("a4-ring-gap.img"), "", "apfsck");
     }
-    let c = ContainerWriter::open(t.clone()).unwrap();
+    let c = crate::write::fs::tests::open(&t);
     assert_eq!(c.xid(), w.xid());
 }
 
@@ -1491,8 +1593,8 @@ fn what_the_writer_does_not_know_is_kept_when_an_object_is_rewritten() {
     // Design §3: unknown extended fields of an inode and unknown record types
     // are moved, never dropped; only a tree flag it does not know refuses.
     use crate::write::recs::{Field, key};
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let f = put(&mut w, NodeId(ROOT_ID), "f", &pattern(5000, 1)).unwrap();
     let unknown = Field {
         kind: 0x77,
@@ -1562,8 +1664,8 @@ fn real_every_letter_of_the_fold_table_hashes_as_apfsck_does() {
     }
     let rounds = classes.values().map(Vec::len).max().unwrap();
     let image = |names: &[String]| -> String {
-        let t = Sparse::fixture();
-        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let mut w = crate::write::fs::tests::open(&t);
         for n in names {
             mkdir(&mut w, NodeId(ROOT_ID), n).unwrap();
         }
@@ -1610,8 +1712,8 @@ fn real_the_fold_table_test_is_sensitive_to_a_wrong_fold() {
     use std::sync::atomic::Ordering::SeqCst;
     hash::ALLOW_REFUSED.store(true, SeqCst);
     let image = |names: &[&str]| -> String {
-        let t = Sparse::fixture();
-        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let mut w = crate::write::fs::tests::open(&t);
         for n in names {
             mkdir(&mut w, NodeId(ROOT_ID), n).unwrap();
         }
@@ -1634,8 +1736,8 @@ fn real_the_fold_table_test_is_sensitive_to_a_wrong_fold() {
         let name: String = later.to_string();
         let lower: String = name.chars().flat_map(char::to_lowercase).collect();
         assert_ne!(name, lower, "{later:?}");
-        let t = Sparse::fixture();
-        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let mut w = crate::write::fs::tests::open(&t);
         w.operate(1026, NOW, |op| {
             let id = op.create_dir(NodeId(ROOT_ID), "tmp", None, &NewTimes::default())?;
             // The record of `name` keyed by the hash of its lower case form.
@@ -1676,8 +1778,8 @@ fn real_directory_statistics_variants() {
     ];
     let mut report = String::new();
     for (tag, flag, stats) in cases {
-        let t = Sparse::fixture();
-        let mut w = ContainerWriter::open(t.clone()).unwrap();
+        let t = crate::write::fs::tests::fixture();
+        let mut w = crate::write::fs::tests::open(&t);
         let root = NodeId(ROOT_ID);
         let d = mkdir(&mut w, root, "d").unwrap();
         put(&mut w, d, "f", b"hello").unwrap();
@@ -1710,8 +1812,8 @@ fn real_directory_statistics_variants() {
 
 #[test]
 fn a_folder_that_keeps_directory_statistics_is_not_changed_in_or_below() {
-    let t = Sparse::fixture();
-    let mut w = ContainerWriter::open(t.clone()).unwrap();
+    let t = crate::write::fs::tests::fixture();
+    let mut w = crate::write::fs::tests::open(&t);
     let root = NodeId(ROOT_ID);
     let d = mkdir(&mut w, root, "d").unwrap();
     let sub = mkdir(&mut w, d, "sub").unwrap();

@@ -17,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::fs::Op;
 use super::recs::{I_ACCESS, I_BSD, I_CHANGE, I_CREATE, I_MOD};
 use super::tx::{ContainerWriter, read_only};
+use crate::crypt::VolumeCipher;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, DirStream, Extent, FileAttributes, FileSystem, FileSystemWrite,
@@ -56,6 +57,8 @@ pub struct VolumeWrite {
     view: Mutex<View>,
     /// A view that only reads (a volume the writer does not write).
     read_only: bool,
+    /// Set for an unlocked encrypted volume: the view reads through it.
+    cipher: Option<Arc<VolumeCipher>>,
 }
 
 fn now_ns() -> u64 {
@@ -66,12 +69,25 @@ fn now_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// The reader's volume number `index` on the newest checkpoint of `target`.
-fn mount_view(target: &Arc<dyn BlockTarget>, index: usize) -> Result<Arc<dyn FileSystem>> {
+/// The reader's volume number `index` on the newest checkpoint of `target`,
+/// opened with `cipher` when it is an unlocked encrypted volume.
+fn mount_view(
+    target: &Arc<dyn BlockTarget>,
+    index: usize,
+    cipher: Option<&Arc<VolumeCipher>>,
+) -> Result<Arc<dyn FileSystem>> {
     let source: Arc<dyn BlockSource> = target.clone();
+    if let Some(cipher) = cipher {
+        return Ok(Arc::new(crate::open_unlocked(
+            source,
+            index,
+            Arc::clone(cipher),
+        )?));
+    }
     match crate::mount_slot(source, index)?.state {
         VolumeState::Ready(fs) => Ok(fs),
         VolumeState::Failed(e) => Err(e),
+        VolumeState::Locked(_) => Err(read_only("This volume is locked: unlock it first")),
         _ => Err(Error::unsupported("this volume cannot be read")),
     }
 }
@@ -87,9 +103,11 @@ impl VolumeWrite {
         oid: u64,
         read_only: bool,
     ) -> Result<Arc<Self>> {
-        let (xid, fs) = {
+        let (xid, fs, cipher) = {
             let w = shared.lock();
-            (w.xid(), mount_view(&shared.target, index)?)
+            let cipher = w.key(oid);
+            let fs = mount_view(&shared.target, index, cipher.as_ref())?;
+            (w.xid(), fs, cipher)
         };
         Ok(Arc::new(Self {
             shared,
@@ -97,6 +115,7 @@ impl VolumeWrite {
             oid,
             view: Mutex::new(View { xid, fs }),
             read_only,
+            cipher,
         }))
     }
 
@@ -119,7 +138,7 @@ impl VolumeWrite {
         };
         let mut v = self.view.lock().unwrap_or_else(PoisonError::into_inner);
         if v.xid != xid {
-            v.fs = mount_view(&self.shared.target, self.index)?;
+            v.fs = mount_view(&self.shared.target, self.index, self.cipher.as_ref())?;
             v.xid = xid;
         }
         Ok(Arc::clone(&v.fs))
