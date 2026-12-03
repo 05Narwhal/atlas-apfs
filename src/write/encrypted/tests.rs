@@ -375,6 +375,38 @@ fn a_volume_without_a_usable_encryption_record_is_not_written() {
     }
 }
 
+/// A volume without `APFS_FS_ONEKEY` keeps its keys in a Mac's Secure
+/// Enclave: it is refused for reading and writing, and nothing is written.
+#[test]
+fn a_volume_with_per_file_keys_is_refused() {
+    let t = fixture();
+    let nx = crate::container::Container::open(t.clone()).unwrap();
+    let oid = nx.superblock.fs_oids[0];
+    let paddr = nx
+        .omap
+        .lookup(&nx.blocks, oid, nx.xid())
+        .unwrap()
+        .unwrap()
+        .paddr;
+    let mut block = t.block(paddr);
+    // `apfs_fs_flags` at 264: clear the one-key bit and seal the block again.
+    let flags = u64::from_le_bytes(block[264..272].try_into().unwrap()) & !0x8;
+    block[264..272].copy_from_slice(&flags.to_le_bytes());
+    crate::object::seal(&mut block);
+    t.set_block(paddr, &block);
+    t.clear_log();
+    let w = mounted(&t);
+    let refusal = w.volumes()[0].refusal.clone().unwrap();
+    assert!(refusal.contains("only be unlocked on the Mac"), "{refusal}");
+    let refused = w.unlock(0, "correct horse");
+    assert!(
+        matches!(&refused, Err(Error::ReadOnly { reason }) if reason.contains("only be unlocked on the Mac")),
+        "refused for another reason"
+    );
+    assert!(matches!(w.volume(0), Err(Error::ReadOnly { .. })));
+    assert!(t.log().is_empty(), "something was written");
+}
+
 #[test]
 fn keys_the_free_space_map_calls_free_refuse_the_container() {
     let t = fixture();
@@ -528,13 +560,37 @@ fn encrypted_copy_throughput() {
     }
     let cipher = crate::crypt::VolumeCipher::new(&crate::crypt::testkit::VEK, 4096, 1).unwrap();
     let mut data = vec![0x5A_u8; 256 << 20];
-    let started = std::time::Instant::now();
-    for (i, chunk) in data.chunks_mut(2 << 20).enumerate() {
-        assert!(cipher.encrypt_at(i as u64 * 512, chunk));
-    }
+    // One thread: a sector at a time, which never takes the threaded path.
+    let one_thread = |data: &mut [u8], f: &dyn Fn(u64, &mut [u8])| {
+        let started = std::time::Instant::now();
+        for (i, sector) in data.chunks_mut(512).enumerate() {
+            f(i as u64, sector);
+        }
+        256.0 / started.elapsed().as_secs_f64()
+    };
     println!(
         "AES-128-XTS encryption, one thread: {:.0} MiB/s",
+        one_thread(&mut data, &|i, s| cipher.encrypt(i, s))
+    );
+    println!(
+        "AES-128-XTS decryption, one thread: {:.0} MiB/s",
+        one_thread(&mut data, &|i, s| cipher.decrypt(i, s))
+    );
+    // Up to four threads: 2 MiB at a time, as the writer and the reader hand it over.
+    let split = |data: &mut [u8], f: &dyn Fn(u64, &mut [u8])| {
+        let started = std::time::Instant::now();
+        for (i, chunk) in data.chunks_mut(2 << 20).enumerate() {
+            f(i as u64 * 4096, chunk);
+        }
         256.0 / started.elapsed().as_secs_f64()
+    };
+    println!(
+        "AES-128-XTS encryption, 2 MiB buffers (up to 4 threads): {:.0} MiB/s",
+        split(&mut data, &|i, s| cipher.encrypt(i, s))
+    );
+    println!(
+        "AES-128-XTS decryption, 2 MiB buffers (up to 4 threads): {:.0} MiB/s",
+        split(&mut data, &|i, s| cipher.decrypt(i, s))
     );
 }
 
