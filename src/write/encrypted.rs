@@ -86,3 +86,6 @@ impl Op<'_> {
         xattr_value_stream(flags, sid, size, alloc, crypto)
     }
 }
+
+#[cfg(test)]
+mod tests;

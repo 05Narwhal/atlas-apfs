@@ -20,7 +20,7 @@ use crate::bytes::{le_u16, le_u32, le_u64};
 use crate::records::{OBJ_ID_MASK, drec_name, name_text};
 use crate::write::encrypted::CRYPTO_SW_ID;
 use crate::write::files::ExtRef;
-use crate::write::fs::is_encrypted;
+use crate::write::fs::{is_encrypted, software_class};
 use crate::write::hash;
 use crate::write::recs::{
     FEXT_CRYPTO_ID_IS_TWEAK, I_BSD, I_FLAGS, INODE_HAS_FINDER_INFO, INODE_HAS_RSRC_FORK,
@@ -74,7 +74,7 @@ fn check_encryption(fs: &[(Vec<u8>, Vec<u8>)], errors: &mut Vec<String>) {
         let w = le_u64(k, 0).unwrap_or(0);
         let (id, ty) = (w & OBJ_ID_MASK, w >> 60);
         if ty == u64::from(T_CRYPTO_STATE) && id == CRYPTO_SW_ID {
-            record = true;
+            record = software_class(v).is_some();
         } else if ty == u64::from(T_FILE_EXTENT) {
             if le_u64(v, 0).is_none_or(|word| (word >> 56) & FEXT_CRYPTO_ID_IS_TWEAK == 0) {
                 err(format!(

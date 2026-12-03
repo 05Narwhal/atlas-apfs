@@ -100,7 +100,7 @@ pub(crate) struct VolCrypt {
 /// (`j_crypto_val_t`: a reference count, then the wrapped state with its major
 /// version, class and wrapped-key length). `None` for a record of another
 /// version, with a key of its own, or without a class.
-fn software_class(value: &[u8]) -> Option<u32> {
+pub(crate) fn software_class(value: &[u8]) -> Option<u32> {
     let major = le_u16(value, 4)?;
     let class = le_u32(value, 12)?;
     let key_len = le_u16(value, 22)?;
