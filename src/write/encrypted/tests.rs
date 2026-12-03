@@ -98,9 +98,11 @@ fn write_everything(w: &ApfsWrite, mark: &str) -> Vec<(String, Vec<u8>)> {
     let head = text("sparse", 4096);
     let mut stored = head.clone();
     stored.extend_from_slice(&text("tail", 100));
-    let mut spec = NewFile::default();
-    spec.len = 9 * 4096 + 100;
-    spec.holes = vec![hole];
+    let spec = NewFile {
+        len: 9 * 4096 + 100,
+        holes: vec![hole],
+        ..NewFile::default()
+    };
     wr.create_file_with(root, "sparse", &mut &stored[..], &spec, &mut go())
         .unwrap();
     let mut whole = head;
@@ -411,7 +413,7 @@ fn written_sample_reads_back_and_is_saved() {
     // The container starts at LBA 40 and is 8,112 sectors long.
     let container = &image[40 * 512..(40 + 8112) * 512];
     let t = Sparse::new((container.len() / BS) as u64);
-    for (i, block) in container.chunks_exact(BS).enumerate() {
+    for (i, block) in container.as_chunks::<BS>().0.iter().enumerate() {
         t.set_block(i as u64, block);
     }
     let w = mounted(&t);
@@ -476,6 +478,64 @@ fn written_sample_reads_back_and_is_saved() {
         116
     );
     t.dump(&out.join("sample-written.apfs")).unwrap();
+}
+
+/// What encrypting costs a copy: 40 MiB into a file on the encrypted fixture
+/// and on the plain one, both in memory. Run with
+/// `cargo test --release --lib encrypted_copy_throughput -- --ignored --nocapture`.
+#[test]
+#[ignore = "a timing, for release builds"]
+fn encrypted_copy_throughput() {
+    let data = vec![0x5A_u8; 40 << 20];
+    for (what, t) in [("plain", Sparse::fixture()), ("encrypted", fixture())] {
+        let w = mounted(&t);
+        if w.volumes()[0].locked {
+            w.unlock(0, &Secrets::default().password).unwrap();
+        }
+        let v = w.volume(0).unwrap();
+        let mut best = f64::MAX;
+        for i in 0..5 {
+            let started = std::time::Instant::now();
+            let node = v
+                .writer()
+                .unwrap()
+                .create_file(
+                    v.root(),
+                    "copy",
+                    &mut &data[..],
+                    data.len() as u64,
+                    &NewTimes::default(),
+                    &mut go(),
+                )
+                .unwrap();
+            best = best.min(started.elapsed().as_secs_f64());
+            v.writer().unwrap().remove(node).unwrap();
+            for _ in 0..2 {
+                w.commit().unwrap();
+                v.writer()
+                    .unwrap()
+                    .create_dir(v.root(), &format!("d{i}"), &NewTimes::default())
+                    .map(|d| v.writer().unwrap().remove(d))
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+        println!(
+            "{what}: 40 MiB in {:.1} ms, {:.0} MiB/s",
+            best * 1000.0,
+            40.0 / best
+        );
+    }
+    let cipher = crate::crypt::VolumeCipher::new(&crate::crypt::testkit::VEK, 4096, 1).unwrap();
+    let mut data = vec![0x5A_u8; 256 << 20];
+    let started = std::time::Instant::now();
+    for (i, chunk) in data.chunks_mut(2 << 20).enumerate() {
+        assert!(cipher.encrypt_at(i as u64 * 512, chunk));
+    }
+    println!(
+        "AES-128-XTS encryption, one thread: {:.0} MiB/s",
+        256.0 / started.elapsed().as_secs_f64()
+    );
 }
 
 /// Saves a written encrypted fixture and a list of what it holds, for the

@@ -39,6 +39,22 @@ fn random_scripts_on_a_patched_fixture_never_panic() {
     }
 }
 
+/// The same input for the encrypted fixture: the top bit of the length.
+fn encrypted(mut input: Vec<u8>) -> Vec<u8> {
+    input[1] |= 0x80;
+    input
+}
+
+#[test]
+fn random_scripts_on_the_encrypted_fixture_never_panic() {
+    for seed in 2000..2060u64 {
+        atlas_apfs::fuzzing::write_sequence(&encrypted(input(seed, 40, 0)));
+    }
+    for seed in 3000..3060u64 {
+        atlas_apfs::fuzzing::write_sequence(&encrypted(input(seed, 25, 6)));
+    }
+}
+
 #[test]
 fn short_and_empty_inputs_are_fine() {
     for len in 0..8 {
@@ -97,6 +113,15 @@ fn write_apfs_write_seeds() {
         [2, 1, 0],
     ];
     std::fs::write(dir.join("hand-3"), pack(&clones, &[])).expect("seed");
+    std::fs::write(dir.join("enc-hand-1"), encrypted(pack(&hand, &[]))).expect("seed");
+    std::fs::write(dir.join("enc-hand-3"), encrypted(pack(&clones, &[]))).expect("seed");
+    for seed in 0..4u64 {
+        std::fs::write(
+            dir.join(format!("enc-random-{seed}")),
+            encrypted(input(2000 + seed, 40, (seed % 2 * 6) as usize)),
+        )
+        .expect("seed");
+    }
     for seed in 0..6u64 {
         std::fs::write(
             dir.join(format!("random-{seed}")),

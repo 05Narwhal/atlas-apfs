@@ -256,7 +256,9 @@ pub mod fuzzing {
 
     /// Mounts the `mkapfs` fixture for writing with `data` laid over its populated blocks,
     /// runs the script on volume 0, closes, checks, mounts it again and reads everything
-    /// back. `data` is two bytes of script length, the script (three bytes a step: an
+    /// back. When the top bit of the length is set the fixture is the encrypted one: the volume
+    /// is unlocked first and read back through a fresh unlock. `data` is two bytes of script
+    /// length (15 bits), the script (three bytes a step: an
     /// operation and two operands), then patches (four bytes each: a position in the
     /// fixture's populated blocks as three bytes, and a value). Errors are fine; a panic or
     /// a hang is the bug.
@@ -271,11 +273,18 @@ pub mod fuzzing {
         let Some((head, rest)) = data.split_at_checked(2) else {
             return;
         };
-        let n = usize::from(u16::from_le_bytes([head[0], head[1]]));
+        let length = u16::from_le_bytes([head[0], head[1]]);
+        let encrypted = length & 0x8000 != 0;
+        let n = usize::from(length & 0x7fff);
         let Some((script, patches)) = rest.split_at_checked(n.min(rest.len())) else {
             return;
         };
-        let target = Sparse::fixture();
+        let secrets = crate::crypt::testkit::Secrets::default();
+        let target = if encrypted {
+            crate::write::encrypted_testkit::encrypted_fixture(&secrets)
+        } else {
+            Sparse::fixture()
+        };
         let populated = target.populated();
         for p in patches.as_chunks::<4>().0.iter().take(64) {
             let pos = usize::from(p[0]) | usize::from(p[1]) << 8 | usize::from(p[2]) << 16;
@@ -290,7 +299,11 @@ pub mod fuzzing {
         let Ok(w) = super::mount_writable(target.clone(), super::WriteOptions::default()) else {
             return;
         };
-        let Ok(vol) = w.volume(0) else {
+        let Ok(vol) = (if encrypted {
+            w.unlock(0, &secrets.password)
+        } else {
+            w.volume(0)
+        }) else {
             return;
         };
         let Some(wr) = vol.writer() else {
@@ -371,6 +384,15 @@ pub mod fuzzing {
         }
         let _ = w.close();
         let snapshot = target.snapshot();
+        if encrypted {
+            if let Ok(w) = super::mount_writable(snapshot, super::WriteOptions::default())
+                && let Ok(v) = w.unlock(0, &secrets.password)
+            {
+                let _ = w.check();
+                read_volume(v);
+            }
+            return;
+        }
         let _ = super::check::check(snapshot.clone() as std::sync::Arc<dyn BlockSource>);
         read_everything(snapshot);
     }
@@ -378,7 +400,7 @@ pub mod fuzzing {
     /// Mounts `source` read-only and reads the folders and the first bytes of every file.
     #[cfg(feature = "test-util")]
     fn read_everything(source: std::sync::Arc<dyn atlas_fs_core::io::block::BlockSource>) {
-        use atlas_fs_core::fs::{DirBatch, DirProgress, NodeKind, Stream, VolumeState};
+        use atlas_fs_core::fs::VolumeState;
         let Ok(volumes) = super::mount(source) else {
             return;
         };
@@ -386,6 +408,15 @@ pub mod fuzzing {
             let VolumeState::Ready(fs) = v.state else {
                 continue;
             };
+            read_volume(fs);
+        }
+    }
+
+    /// Reads the folders and the first bytes of every file of `fs`.
+    #[cfg(feature = "test-util")]
+    fn read_volume(fs: std::sync::Arc<dyn atlas_fs_core::fs::FileSystem>) {
+        use atlas_fs_core::fs::{DirBatch, DirProgress, NodeKind, Stream};
+        {
             let mut stack = vec![fs.root()];
             let mut seen = 0usize;
             while let Some(dir) = stack.pop() {
