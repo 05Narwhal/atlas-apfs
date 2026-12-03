@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::bytes::{le_u16, le_u32, le_u64, len64};
 use super::container::Blocks;
+use super::crypt::VolumeCipher;
 use super::object::{self, HEADER_LEN, ObjHeader, TYPE_BTREE, TYPE_BTREE_NODE};
 use super::omap::Omap;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
@@ -515,12 +516,32 @@ impl NodeCache {
 
 /// Reads and verifies one node, through the cache.
 pub(crate) fn read_node(blocks: &Blocks, paddr: u64, spec: &NodeSpec) -> Result<Arc<Node>> {
-    let key = (0u16, paddr);
+    read_node_with(blocks, paddr, spec, None)
+}
+
+/// [`read_node`], decrypting the block with `cipher` when one is given.
+fn read_node_with(
+    blocks: &Blocks,
+    paddr: u64,
+    spec: &NodeSpec,
+    cipher: Option<&VolumeCipher>,
+) -> Result<Arc<Node>> {
+    let key = (cipher.map_or(0, |c| c.space), paddr);
     if let Some(node) = blocks.nodes.get(key) {
         check_cached(&node, spec)?;
         return Ok(node);
     }
-    let data = blocks.block(paddr)?;
+    let mut data = blocks.block(paddr)?;
+    if let Some(cipher) = cipher {
+        let first = cipher.first_unit(paddr).ok_or_else(|| {
+            node_corrupt(
+                spec.structure,
+                paddr,
+                CorruptKind::Other("block address is past the cipher's numbering"),
+            )
+        })?;
+        cipher.decrypt(first, &mut data);
+    }
     if spec.headers {
         let header = object::verify(
             &data,
@@ -589,6 +610,14 @@ pub(crate) enum Children {
     },
 }
 
+/// How an encrypted volume's tree is read: the cipher, and whether the root
+/// block is encrypted (its object map says so, as it does for each child).
+#[derive(Clone)]
+pub(crate) struct Encryption {
+    pub cipher: Arc<VolumeCipher>,
+    pub root_encrypted: bool,
+}
+
 /// One B-tree of a container, ready to search.
 #[derive(Clone)]
 pub(crate) struct Tree {
@@ -601,6 +630,8 @@ pub(crate) struct Tree {
     structure: &'static str,
     /// Most node loads one iteration may make.
     node_limit: u64,
+    /// Set for the file-system tree of an unlocked volume.
+    encryption: Option<Encryption>,
 }
 
 /// What [`Tree::open`] needs to know of a tree.
@@ -626,6 +657,15 @@ pub(crate) struct TreeSpec {
 impl Tree {
     /// Reads the root and checks it describes the tree `spec` expects.
     pub fn open(blocks: &Blocks, spec: TreeSpec) -> Result<Self> {
+        Self::open_encrypted(blocks, spec, None)
+    }
+
+    /// [`Self::open`] for a tree of an encrypted volume.
+    pub fn open_encrypted(
+        blocks: &Blocks,
+        spec: TreeSpec,
+        encryption: Option<Encryption>,
+    ) -> Result<Self> {
         let node_spec = NodeSpec {
             oid: spec.headers.then_some(spec.root_oid),
             headers: spec.headers,
@@ -633,7 +673,11 @@ impl Tree {
             subtype: spec.subtype,
             structure: spec.structure,
         };
-        let root = read_node(blocks, spec.root, &node_spec)?;
+        let root_cipher = encryption
+            .as_ref()
+            .filter(|e| e.root_encrypted)
+            .map(|e| &*e.cipher);
+        let root = read_node_with(blocks, spec.root, &node_spec, root_cipher)?;
         let corrupt = |kind| node_corrupt(spec.structure, spec.root, kind);
         let info = match (root.flags & BTNODE_ROOT != 0, root.info) {
             (true, Some(info)) => info,
@@ -684,11 +728,18 @@ impl Tree {
             subtype: spec.subtype,
             structure: spec.structure,
             node_limit: info.node_count.min(blocks.block_count).saturating_add(1),
+            encryption,
         })
     }
 
     fn root_node(&self, blocks: &Blocks) -> Result<Arc<Node>> {
-        read_node(blocks, self.root, &self.spec(self.root_oid, self.headers))
+        let cipher = self
+            .encryption
+            .as_ref()
+            .filter(|e| e.root_encrypted)
+            .map(|e| &*e.cipher);
+        let spec = self.spec(self.root_oid, self.headers);
+        read_node_with(blocks, self.root, &spec, cipher)
     }
 
     fn spec(&self, oid: Option<u64>, headers: bool) -> NodeSpec {
@@ -707,6 +758,7 @@ impl Tree {
         let id = parent
             .child(i)
             .ok_or_else(|| corrupt(CorruptKind::Other("index entry without a child id")))?;
+        let mut cipher = None;
         let (paddr, oid, headers) = match &self.children {
             Children::Physical => (id, Some(id), self.headers),
             Children::Virtual { omap, xid } => {
@@ -718,13 +770,16 @@ impl Tree {
                     ))
                 })?;
                 if mapping.flags & super::omap::OMAP_VAL_ENCRYPTED != 0 {
-                    return Err(Error::unsupported("encrypted volume"));
+                    match &self.encryption {
+                        Some(e) => cipher = Some(&*e.cipher),
+                        None => return Err(Error::unsupported("encrypted volume")),
+                    }
                 }
                 let headers = self.headers && mapping.flags & super::omap::OMAP_VAL_NOHEADER == 0;
                 (mapping.paddr, Some(id), headers)
             }
         };
-        let node = read_node(blocks, paddr, &self.spec(oid, headers))?;
+        let node = read_node_with(blocks, paddr, &self.spec(oid, headers), cipher)?;
         if node.flags & BTNODE_ROOT != 0 || Some(node.level) != parent.level.checked_sub(1) {
             return Err(node_corrupt(
                 self.structure,

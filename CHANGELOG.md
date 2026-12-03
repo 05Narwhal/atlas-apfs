@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Software-encrypted volumes are read: keybags, password and personal recovery key unlock, the password hint.
+
 ## 26.0.2-a
 
 Crate metadata: the documentation link now points to https://disk-atlas.julianloy.com/docs and the homepage field is removed. No code changes.

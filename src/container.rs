@@ -122,6 +122,8 @@ pub(crate) struct NxSuperblock {
     pub fs_oids: Vec<u64>,
     /// `nx_keylocker`: address and block count.
     pub keylocker: (u64, u64),
+    /// `nx_flags`.
+    pub flags: u64,
 }
 
 impl NxSuperblock {
@@ -192,6 +194,7 @@ impl NxSuperblock {
                 le_u64(block, 1296).ok_or_else(short)?,
                 le_u64(block, 1304).ok_or_else(short)?,
             ),
+            flags: le_u64(block, 1264).ok_or_else(short)?,
         })
     }
 }

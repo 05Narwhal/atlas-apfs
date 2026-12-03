@@ -8,9 +8,10 @@ use std::cmp::Ordering;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use super::btree::{Cursor, Layout, Tree, TreeSpec};
+use super::btree::{Cursor, Encryption, Layout, Tree, TreeSpec};
 use super::bytes::{array, bytes, le_u16, le_u32, le_u64, len64};
 use super::container::{Blocks, Container};
+use super::crypt::{UNIT, VolumeCipher};
 use super::object::{OBJ_NOHEADER, TYPE_FEXT_TREE, TYPE_FSTREE};
 use super::omap::{OMAP_VAL_ENCRYPTED, OMAP_VAL_NOHEADER, Omap};
 use super::records::{
@@ -102,6 +103,8 @@ pub(crate) struct ApfsSuperblock {
     pub fs_flags: u64,
     pub name: String,
     pub role: u16,
+    /// `apfs_er_state_oid`: non-zero while encryption is being changed.
+    pub er_state_oid: u64,
     pub fext_tree_oid: u64,
     pub fext_tree_type: u32,
 }
@@ -144,6 +147,7 @@ impl ApfsSuperblock {
             fs_flags: le_u64(block, 264).ok_or_else(short)?,
             name: name_text(bytes(block, 704, 256).ok_or_else(short)?),
             role: le_u16(block, 964).ok_or_else(short)?,
+            er_state_oid: le_u64(block, 976).ok_or_else(short)?,
             fext_tree_oid: le_u64(block, 1032).ok_or_else(short)?,
             fext_tree_type: le_u32(block, 1040).ok_or_else(short)?,
         })
@@ -198,6 +202,8 @@ pub(crate) struct Core {
     /// Directory record keys carry a name hash.
     hashed: bool,
     case_insensitive: bool,
+    /// Set for an unlocked encrypted volume: file data is read through it.
+    cipher: Option<Arc<VolumeCipher>>,
 }
 
 /// A mounted APFS volume.
@@ -218,7 +224,18 @@ impl Volume {
     /// transaction `xid`.
     pub(crate) fn open(container: Arc<Container>, sb: ApfsSuperblock, xid: u64) -> Result<Self> {
         let name = sb.name.clone();
-        Self::open_at(container, sb, xid, None, name)
+        Self::open_at(container, sb, xid, None, name, None)
+    }
+
+    /// [`Self::open`] for an encrypted volume unlocked as `cipher`.
+    pub(crate) fn open_encrypted(
+        container: Arc<Container>,
+        sb: ApfsSuperblock,
+        xid: u64,
+        cipher: Arc<VolumeCipher>,
+    ) -> Result<Self> {
+        let name = sb.name.clone();
+        Self::open_at(container, sb, xid, None, name, Some(cipher))
     }
 
     /// [`Self::open`] with the object map given (a snapshot shares the live
@@ -229,10 +246,15 @@ impl Volume {
         xid: u64,
         omap: Option<Arc<Omap>>,
         name: String,
+        cipher: Option<Arc<VolumeCipher>>,
     ) -> Result<Self> {
         check_features(&sb)?;
-        if sb.encrypted() {
+        if sb.encrypted() && cipher.is_none() {
             return Err(Error::unsupported("encrypted volume"));
+        }
+        // Sealed volumes' extents carry no data-unit numbers.
+        if cipher.is_some() && sb.incompatible & INCOMPAT_SEALED != 0 {
+            return Err(Error::unsupported("an encrypted, sealed volume"));
         }
         let blocks = Arc::clone(&container.blocks);
         let omap = match omap {
@@ -264,11 +286,16 @@ impl Volume {
                     CorruptKind::Other("root is not in the volume's object map"),
                 )
             })?;
-        if root.flags & OMAP_VAL_ENCRYPTED != 0 {
+        let root_encrypted = root.flags & OMAP_VAL_ENCRYPTED != 0;
+        if root_encrypted && cipher.is_none() {
             return Err(Error::unsupported("encrypted volume"));
         }
         let headers = sb.root_tree_type & OBJ_NOHEADER == 0 && root.flags & OMAP_VAL_NOHEADER == 0;
-        let fs_tree = Tree::open(
+        let encryption = cipher.as_ref().map(|cipher| Encryption {
+            cipher: Arc::clone(cipher),
+            root_encrypted,
+        });
+        let fs_tree = Tree::open_encrypted(
             &blocks,
             TreeSpec {
                 root: root.paddr,
@@ -279,6 +306,7 @@ impl Volume {
                 structure: "file-system tree",
                 omap: Some((Arc::clone(&omap), xid)),
             },
+            encryption,
         )?;
         let insensitive =
             sb.incompatible & (INCOMPAT_CASE_INSENSITIVE | INCOMPAT_NORMALIZATION_INSENSITIVE);
@@ -309,6 +337,7 @@ impl Volume {
             omap,
             fs_tree,
             fext_tree,
+            cipher,
         };
         Ok(Self {
             core: Arc::new(core),
@@ -615,6 +644,7 @@ impl Core {
             logical: e.logical,
             len: e.len,
             paddr: e.paddr,
+            crypto: e.crypto_id,
             zeros,
         });
         Ok(())
@@ -626,6 +656,7 @@ impl Core {
             XValue::Embedded(d) => Ok(Arc::new(MemSource::new(d.clone()))),
             XValue::Stream { id, size } => Ok(Arc::new(ExtentSource {
                 blocks: Arc::clone(&self.blocks),
+                cipher: self.cipher.clone(),
                 runs: self.runs(*id)?,
                 len: *size,
                 sparse: false,
@@ -675,6 +706,9 @@ struct Run {
     logical: u64,
     len: u64,
     paddr: u64,
+    /// The extent's `crypto_id`: on an encrypted volume, the block its data
+    /// was first written to, which numbers its data units.
+    crypto: u64,
     /// A hole or preallocated space: reads as zeros.
     zeros: bool,
 }
@@ -682,6 +716,8 @@ struct Run {
 /// A stream's content through its file extents (§5.3).
 pub(crate) struct ExtentSource {
     blocks: Arc<Blocks>,
+    /// Set on an unlocked encrypted volume.
+    cipher: Option<Arc<VolumeCipher>>,
     runs: Vec<Run>,
     len: u64,
     /// Missing extents read as zeros (a sparse file).
@@ -706,9 +742,13 @@ impl ExtentSource {
                     let n = usize::try_from(r.logical.saturating_add(r.len).saturating_sub(pos))
                         .map_or(left, |room| room.min(left));
                     let at = (!r.zeros).then(|| {
-                        r.paddr
-                            .checked_mul(bs)
-                            .and_then(|b| b.checked_add(pos.saturating_sub(r.logical)))
+                        let within = pos.saturating_sub(r.logical);
+                        let byte = r.paddr.checked_mul(bs)?.checked_add(within)?;
+                        let unit = match &self.cipher {
+                            Some(cipher) => Some(cipher.first_unit(r.crypto)?),
+                            None => None,
+                        };
+                        Some((byte, within, unit))
                     });
                     (n, at)
                 }
@@ -735,8 +775,21 @@ impl ExtentSource {
             match from {
                 None => chunk.fill(0),
                 Some(None) => return Err(bad_record(self.id, "file extent address overflows")),
-                Some(Some(byte)) if bulk => source.read_bulk(byte, chunk)?,
-                Some(Some(byte)) => source.read_at(byte, chunk)?,
+                Some(Some((byte, within, unit))) => {
+                    let read = |at: u64, out: &mut [u8]| {
+                        if bulk {
+                            source.read_bulk(at, out)
+                        } else {
+                            source.read_at(at, out)
+                        }
+                    };
+                    match (&self.cipher, unit) {
+                        (Some(cipher), Some(unit)) => {
+                            read_decrypted(cipher, unit, byte, within, chunk, &read)?;
+                        }
+                        _ => read(byte, chunk)?,
+                    }
+                }
             }
             done = done.saturating_add(n);
             pos = pos.saturating_add(len64(n));
@@ -745,8 +798,12 @@ impl ExtentSource {
     }
 
     /// The runs as byte extents of the container, holes left out, adjacent
-    /// runs merged.
+    /// runs merged. None on an encrypted volume: the container's bytes there
+    /// are not the stream's.
     fn extents(&self) -> Vec<Extent> {
+        if self.cipher.is_some() {
+            return Vec::new();
+        }
         let bs = u64::from(self.blocks.block_size);
         let mut out: Vec<Extent> = Vec::new();
         for r in self.runs.iter().filter(|r| !r.zeros) {
@@ -763,6 +820,59 @@ impl ExtentSource {
         }
         out
     }
+}
+
+/// Fills `out` with the plain bytes at `byte` of the container, `within`
+/// bytes into an extent whose first data unit is `first`. Whole units are
+/// read into `out` and decrypted there; a part unit at either end goes
+/// through a buffer of one unit.
+fn read_decrypted(
+    cipher: &VolumeCipher,
+    first: u64,
+    byte: u64,
+    within: u64,
+    out: &mut [u8],
+    read: &dyn Fn(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let unit_len = len64(UNIT);
+    let skew = within.checked_rem(unit_len).unwrap_or(0);
+    // The unit the first wanted byte lies in, and where that unit starts.
+    let mut unit = first.wrapping_add(within.checked_div(unit_len).unwrap_or(0));
+    let mut at = byte.saturating_sub(skew);
+    let mut out = out;
+    let skew = usize::try_from(skew).unwrap_or(0);
+    if skew != 0 {
+        let mut one = [0u8; UNIT];
+        read(at, &mut one)?;
+        cipher.decrypt(unit, &mut one);
+        let n = out.len().min(UNIT.saturating_sub(skew));
+        let (head, rest) = std::mem::take(&mut out).split_at_mut(n);
+        for (dst, src) in head.iter_mut().zip(one.iter().skip(skew)) {
+            *dst = *src;
+        }
+        out = rest;
+        unit = unit.wrapping_add(1);
+        at = at.saturating_add(unit_len);
+    }
+    let whole = out
+        .len()
+        .saturating_sub(out.len().checked_rem(UNIT).unwrap_or(0));
+    let (middle, tail) = out.split_at_mut(whole);
+    if !middle.is_empty() {
+        read(at, middle)?;
+        cipher.decrypt(unit, middle);
+        unit = unit.wrapping_add(len64(whole.checked_div(UNIT).unwrap_or(0)));
+        at = at.saturating_add(len64(whole));
+    }
+    if !tail.is_empty() {
+        let mut one = [0u8; UNIT];
+        read(at, &mut one)?;
+        cipher.decrypt(unit, &mut one);
+        for (dst, src) in tail.iter_mut().zip(one.iter()) {
+            *dst = *src;
+        }
+    }
+    Ok(())
 }
 
 impl BlockSource for ExtentSource {
@@ -964,6 +1074,7 @@ impl FileSystem for Volume {
         };
         let source = ExtentSource {
             blocks: Arc::clone(&self.core.blocks),
+            cipher: self.core.cipher.clone(),
             runs: self.core.runs(id)?,
             len: 0,
             sparse: false,
@@ -998,6 +1109,7 @@ impl FileSystem for Volume {
             }
             (_, Stream::Data) => Ok(Arc::new(ExtentSource {
                 blocks: Arc::clone(&self.core.blocks),
+                cipher: self.core.cipher.clone(),
                 runs: self.core.runs(f.inode.private_id)?,
                 len: f.inode.dstream.map_or(0, |d| d.size),
                 sparse: f.inode.internal_flags & INODE_IS_SPARSE != 0,
@@ -1083,6 +1195,7 @@ impl FileSystem for Volume {
             record.xid,
             Some(Arc::clone(&self.core.omap)),
             name,
+            self.core.cipher.clone(),
         )?))
     }
 

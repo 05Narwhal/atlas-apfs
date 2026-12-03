@@ -28,6 +28,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "apfs_keybag"
+path = "fuzz_targets/apfs_keybag.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "apfs_write"
 path = "fuzz_targets/apfs_write.rs"
 test = false

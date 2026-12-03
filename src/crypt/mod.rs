@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 Julian A. Loy.
+
+//! Software-encrypted volumes (APFS Encrypted): the container and volume
+//! keybags, the wrapped keys in them, the password and recovery-key unlock,
+//! and the cipher a volume's file-system tree and file data are read through.
+//!
+//! The key chain is Apple's (*APFS Reference*, "Accessing Encrypted
+//! Objects"): the password unwraps a key encryption key (KEK) of the volume
+//! keybag, which unwraps the volume encryption key (VEK) of the container
+//! keybag. Keybags are AES-XTS encrypted with the UUID they belong to; the
+//! tree and the file data with the VEK. The layout of the wrapped keys and
+//! the tweak numbering are measured on a published sample volume.
+//!
+//! Keys and unwrapped material live in [`zeroize::Zeroizing`] buffers, and no
+//! type that holds one is `Debug`. They are not locked into memory: this
+//! crate forbids `unsafe`.
+
+pub(crate) mod blob;
+mod cipher;
+mod der;
+mod keybag;
+mod keywrap;
+#[cfg(test)]
+pub(crate) mod testkit;
+#[cfg(test)]
+mod tests;
+mod unlock;
+
+pub(crate) use cipher::{UNIT, VolumeCipher};
+pub(crate) use unlock::locked;
+
+/// Entry points for the keybag fuzz target.
+#[doc(hidden)]
+pub(crate) fn fuzz_keybag(data: &[u8]) {
+    let Ok(bag) = keybag::Keybag::parse(data, 0) else {
+        return;
+    };
+    for entry in &bag.entries {
+        fuzz_blob(&entry.data);
+    }
+}
+
+/// Parses `data` as a wrapped key of either kind.
+#[doc(hidden)]
+pub(crate) fn fuzz_blob(data: &[u8]) {
+    let _ = blob::Kek::parse(data);
+    let _ = blob::Vek::parse(data);
+}

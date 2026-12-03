@@ -11,6 +11,7 @@ APFS is the filesystem of modern Macs, iPhones and iPads. `atlas-apfs` mounts an
 - Container superblock from the **newest valid checkpoint**, container and volume **object maps**, and the space manager.
 - **Case-sensitive and case-insensitive** volumes, and **sealed** (system) volumes.
 - **Sparse and cloned extents**.
+- **Encrypted volumes** (software encryption, as Disk Utility makes on external disks): `VolumeState::Locked`, opened with the password or personal recovery key, with the password hint; volumes keyed by a Mac's Secure Enclave are reported as unreadable. Reading only.
 - **Snapshots**, opened as read-only views.
 - **decmpfs compressed files**, through `atlas-hfsplus`.
 - A volume that cannot be read is reported as `VolumeState::Failed` beside the others, so one bad volume does not hide the rest.

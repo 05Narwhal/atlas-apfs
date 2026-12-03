@@ -11,8 +11,13 @@
 //! cannot be read is reported as [`VolumeState::Failed`] beside the others.
 //!
 //! Damaged input is an error, never a panic: every length, offset and count
-//! read from the disk is checked before use. Encrypted volumes are not
-//! read.
+//! read from the disk is checked before use.
+//!
+//! A volume encrypted in software (*APFS (Encrypted)*, as Disk Utility makes
+//! it on external disks) is reported as
+//! [`VolumeState::Locked`](atlas_fs_core::fs::VolumeState::Locked) and opens
+//! with its password or personal recovery key. Volumes whose keys a Mac's
+//! Secure Enclave holds cannot be read.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -73,6 +78,7 @@ pub(crate) mod bytes;
 pub mod check;
 mod check_records;
 pub(crate) mod container;
+pub(crate) mod crypt;
 #[cfg(test)]
 mod fuzz_seeds;
 pub(crate) mod object;
@@ -112,7 +118,8 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Vec<ContainerVolume>> {
         .superblock
         .fs_oids
         .iter()
-        .map(|&oid| open_slot(&container, oid))
+        .enumerate()
+        .map(|(slot, &oid)| open_slot(&container, slot, oid))
         .collect())
 }
 
@@ -122,7 +129,7 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Vec<ContainerVolume>> {
 pub(crate) fn mount_slot(source: Arc<dyn BlockSource>, index: usize) -> Result<ContainerVolume> {
     let container = Container::open(source)?;
     match container.superblock.fs_oids.get(index) {
-        Some(&oid) => Ok(open_slot(&container, oid)),
+        Some(&oid) => Ok(open_slot(&container, index, oid)),
         None => Err(Error::unsupported("there is no such volume")),
     }
 }
@@ -151,16 +158,23 @@ fn read_superblock(container: &Container, oid: u64) -> Result<ApfsSuperblock> {
     ApfsSuperblock::parse(&block, mapping.paddr, header.xid)
 }
 
-fn open_slot(container: &Arc<Container>, oid: u64) -> ContainerVolume {
+fn open_slot(container: &Arc<Container>, slot: usize, oid: u64) -> ContainerVolume {
     let sb = match read_superblock(container, oid) {
         Ok(sb) => sb,
         Err(e) => return ContainerVolume::new("", None, VolumeState::Failed(e)),
     };
     let name = sb.name.clone();
     let role = role_of(sb.role);
-    let state = match Volume::open(Arc::clone(container), sb, container.xid()) {
-        Ok(volume) => VolumeState::Ready(Arc::new(volume)),
-        Err(e) => VolumeState::Failed(e),
+    let state = if sb.encrypted() {
+        match crypt::locked(container, sb, slot) {
+            Ok(locked) => VolumeState::Locked(locked),
+            Err(e) => VolumeState::Failed(e),
+        }
+    } else {
+        match Volume::open(Arc::clone(container), sb, container.xid()) {
+            Ok(volume) => VolumeState::Ready(Arc::new(volume)),
+            Err(e) => VolumeState::Failed(e),
+        }
     };
     ContainerVolume::new(name, role, state)
 }
@@ -384,6 +398,13 @@ pub mod fuzzing {
                 }
             }
         }
+    }
+
+    /// Parses `data` as a decrypted keybag, and its entries and `data` itself
+    /// as wrapped keys. Errors are fine; a panic is the bug.
+    pub fn keybag(data: &[u8]) {
+        super::crypt::fuzz_keybag(data);
+        super::crypt::fuzz_blob(data);
     }
 
     /// Opens the container in `data` and resolves every volume through its
