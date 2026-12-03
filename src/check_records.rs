@@ -394,7 +394,7 @@ fn coverage(runs: &[(u64, u64)]) -> Vec<(u64, u64, u32)> {
     while i < ev.len() {
         let at = ev[i].0;
         if depth > 0 && at > from {
-            out.push((from, at, depth as u32));
+            out.push((from, at, depth.cast_unsigned()));
         }
         while i < ev.len() && ev[i].0 == at {
             depth += ev[i].1;

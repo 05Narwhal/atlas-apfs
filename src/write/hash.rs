@@ -24,9 +24,17 @@ use unicode_normalization::UnicodeNormalization;
 const HASH_BITS: u32 = 22;
 /// Bits of the length.
 const LEN_BITS: u32 = 10;
+/// The length bits of `name_len_and_hash`.
+const LEN_MASK: u32 = (1 << LEN_BITS) - 1;
 /// Longest name stored, with its NUL (`LEN_BITS`).
 pub(crate) const MAX_NAME_BYTES: usize = 255;
 
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
+    clippy::indexing_slicing,
+    reason = "a constant table: both counters stop at the loop's bound"
+)]
 const fn crc_table() -> [u32; 256] {
     let mut t = [0u32; 256];
     let mut i = 0;
@@ -65,7 +73,7 @@ pub(crate) fn fold_full(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match FOLD.binary_search_by_key(&(c as u32), |e| e.0) {
-            Ok(i) => out.push_str(FOLD[i].1),
+            Ok(i) => out.push_str(FOLD.get(i).map_or("", |e| e.1)),
             Err(_) => out.push(c),
         }
     }
@@ -96,7 +104,8 @@ pub(crate) fn hash_text(text: &str) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for c in text.chars() {
         for b in u32::from(c).to_le_bytes() {
-            crc = CRC[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+            let [low, ..] = (crc ^ u32::from(b)).to_le_bytes();
+            crc = CRC.get(usize::from(low)).copied().unwrap_or(0) ^ (crc >> 8);
         }
     }
     crc & ((1 << HASH_BITS) - 1)
@@ -104,7 +113,7 @@ pub(crate) fn hash_text(text: &str) -> u32 {
 
 /// `name_len_and_hash` for `name` (the length counts the NUL).
 pub(crate) fn len_and_hash(name: &str, case_fold: bool) -> u32 {
-    let len = u32::try_from(name.len() + 1).unwrap_or(u32::MAX) & ((1 << LEN_BITS) - 1);
+    let len = u32::try_from(name.len().saturating_add(1)).unwrap_or(u32::MAX) & LEN_MASK;
     (name_hash(name, case_fold) << LEN_BITS) | len
 }
 
@@ -116,7 +125,7 @@ pub(crate) fn drec_key(parent: u64, name: &str, rules: NameRules) -> Vec<u8> {
         k.extend_from_slice(&len_and_hash(name, rules.case_fold).to_le_bytes());
     } else {
         k.extend_from_slice(
-            &u16::try_from(name.len() + 1)
+            &u16::try_from(name.len().saturating_add(1))
                 .unwrap_or(u16::MAX)
                 .to_le_bytes(),
         );
@@ -178,7 +187,7 @@ pub(crate) fn name_problem(name: &str, rules: NameRules) -> Option<&'static str>
     let allow = false;
     if name.is_empty() {
         Some("A name cannot be empty")
-    } else if name.len() + 1 > MAX_NAME_BYTES {
+    } else if name.len() >= MAX_NAME_BYTES {
         Some("A name can be at most 254 bytes")
     } else if name.contains('\0') || name.contains('/') {
         Some("A name cannot contain a slash or a NUL")

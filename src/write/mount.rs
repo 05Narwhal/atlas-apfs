@@ -206,7 +206,11 @@ impl ApfsWrite {
     /// that can be written. A volume the container refuses says why.
     pub fn volume(&self, index: usize) -> Result<Arc<VolumeWrite>> {
         self.require_writable(index)?;
-        let oid = self.volumes[index].oid;
+        let oid = self
+            .volumes
+            .get(index)
+            .map(|v| v.oid)
+            .ok_or_else(|| read_only("There is no such volume"))?;
         VolumeWrite::open(Arc::clone(&self.shared), index, oid)
     }
 

@@ -156,7 +156,9 @@ impl Op<'_> {
             return Err(Error::unsupported("another name for this item"));
         }
         let sibs = self.siblings(id)?;
-        if names > 1 && sibs.len() != names as usize || names == 1 && sibs.len() > 1 {
+        if names > 1 && usize::try_from(names).ok() != Some(sibs.len())
+            || names == 1 && sibs.len() > 1
+        {
             return Err(bad("an item whose names and sibling links disagree"));
         }
         // The primary name and its record.
@@ -224,7 +226,7 @@ impl Op<'_> {
             // The last name: the item goes (its sibling records with it).
             return self.remove(NodeId(id));
         }
-        if sibs.len() != names as usize {
+        if usize::try_from(names).ok() != Some(sibs.len()) {
             return Err(bad("an item whose names and sibling links disagree"));
         }
         let sid = drec_sibling(&dval)?.ok_or_else(|| bad("a linked name without a sibling id"))?;

@@ -95,6 +95,11 @@ pub(crate) fn key(id: u64, kind: u8) -> Vec<u8> {
         .to_vec()
 }
 
+/// A name's stored length: its bytes and the NUL.
+fn with_nul(name: &str) -> u16 {
+    u16::try_from(name.len().saturating_add(1)).unwrap_or(u16::MAX)
+}
+
 /// A file extent record's key.
 pub(crate) fn extent_key(id: u64, logical: u64) -> Vec<u8> {
     let mut k = key(id, T_FILE_EXTENT);
@@ -105,11 +110,7 @@ pub(crate) fn extent_key(id: u64, logical: u64) -> Vec<u8> {
 /// An extended attribute record's key (the name with its NUL).
 pub(crate) fn xattr_key(id: u64, name: &str) -> Vec<u8> {
     let mut k = key(id, T_XATTR);
-    k.extend_from_slice(
-        &u16::try_from(name.len() + 1)
-            .unwrap_or(u16::MAX)
-            .to_le_bytes(),
-    );
+    k.extend_from_slice(&with_nul(name).to_le_bytes());
     k.extend_from_slice(name.as_bytes());
     k.push(0);
     k
@@ -159,11 +160,7 @@ pub(crate) fn drec_sibling(value: &[u8]) -> Result<Option<u64>> {
 /// A sibling link record's value: the folder and the name of one hard link.
 pub(crate) fn sibling_link_value(parent: u64, name: &str) -> Vec<u8> {
     let mut v = parent.to_le_bytes().to_vec();
-    v.extend_from_slice(
-        &u16::try_from(name.len() + 1)
-            .unwrap_or(u16::MAX)
-            .to_le_bytes(),
-    );
+    v.extend_from_slice(&with_nul(name).to_le_bytes());
     v.extend_from_slice(name.as_bytes());
     v.push(0);
     v
@@ -174,10 +171,15 @@ pub(crate) fn parse_sibling_link(value: &[u8]) -> Result<(u64, String)> {
     let parent = le_u64(value, 0).ok_or_else(|| bad("sibling link record is too short"))?;
     let len = usize::from(le_u16(value, 8).ok_or_else(|| bad("sibling link record is too short"))?);
     let raw = value
-        .get(10..10 + len)
+        .get(10..)
+        .and_then(|rest| rest.get(..len))
         .ok_or_else(|| bad("sibling link name runs past its record"))?;
-    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    Ok((parent, String::from_utf8_lossy(&raw[..end]).into_owned()))
+    Ok((parent, String::from_utf8_lossy(up_to_nul(raw)).into_owned()))
+}
+
+/// `bytes` before the first NUL.
+fn up_to_nul(bytes: &[u8]) -> &[u8] {
+    bytes.split(|&b| b == 0).next().unwrap_or_default()
 }
 
 /// An extended attribute record's value with the data in the record.
@@ -222,24 +224,28 @@ pub(crate) fn parse_fields(blob: &[u8]) -> Result<Vec<Field>> {
     if blob.is_empty() {
         return Ok(Vec::new());
     }
+    let short = || bad("extended field table is cut short");
     let count = usize::from(le_u16(blob, 0).ok_or_else(|| bad("extended fields are cut short"))?);
-    let mut at = 4usize + count * 4;
-    if at > blob.len() {
-        return Err(bad("extended field table is cut short"));
-    }
+    // The table: a four-byte head, then four bytes for each field; the data follows.
+    let table = count
+        .checked_mul(4)
+        .and_then(|t| t.checked_add(4))
+        .ok_or_else(short)?;
+    let entries = blob.get(4..table).ok_or_else(short)?;
+    let mut rest = blob.get(table..).ok_or_else(short)?;
     let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let d = 4 + i * 4;
-        let size = usize::from(le_u16(blob, d + 2).ok_or_else(|| bad("extended field table"))?);
-        let data = blob
-            .get(at..at + size)
+    for &[kind, flags, lo, hi] in entries.as_chunks::<4>().0 {
+        let size = usize::from(u16::from_le_bytes([lo, hi]));
+        let data = rest
+            .get(..size)
             .ok_or_else(|| bad("extended field runs past the record"))?;
         out.push(Field {
-            kind: blob[d],
-            flags: blob[d + 1],
+            kind,
+            flags,
             data: data.to_vec(),
         });
-        at += size.next_multiple_of(8);
+        // The last field's padding may be missing.
+        rest = rest.get(size.next_multiple_of(8)..).unwrap_or_default();
     }
     Ok(out)
 }
@@ -249,23 +255,26 @@ pub(crate) fn encode_fields(fields: &[Field]) -> Vec<u8> {
     if fields.is_empty() {
         return Vec::new();
     }
-    let used: usize = fields
-        .iter()
-        .map(|f| f.data.len().next_multiple_of(8))
-        .sum();
-    let mut out = (fields.len() as u16).to_le_bytes().to_vec();
-    out.extend_from_slice(&(used as u16).to_le_bytes());
+    // The fields of one inode: far below 64 KiB (an inode fits a tree node).
+    let u16_of = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    let used = fields.iter().fold(0usize, |sum, f| {
+        sum.saturating_add(f.data.len().next_multiple_of(8))
+    });
+    let mut out = u16_of(fields.len()).to_le_bytes().to_vec();
+    out.extend_from_slice(&u16_of(used).to_le_bytes());
     for f in fields {
         out.push(f.kind);
         out.push(f.flags);
-        out.extend_from_slice(&(f.data.len() as u16).to_le_bytes());
+        out.extend_from_slice(&u16_of(f.data.len()).to_le_bytes());
     }
     for f in fields {
         out.extend_from_slice(&f.data);
-        out.resize(
-            out.len() + f.data.len().next_multiple_of(8) - f.data.len(),
-            0,
-        );
+        let pad = f
+            .data
+            .len()
+            .next_multiple_of(8)
+            .saturating_sub(f.data.len());
+        out.resize(out.len().saturating_add(pad), 0);
     }
     out
 }
@@ -296,14 +305,27 @@ impl Ino {
     pub fn u64_at(&self, at: usize) -> u64 {
         le_u64(&self.fixed, at).unwrap_or(0)
     }
+    /// Writes the fixed part at `at` (one of the `I_*` offsets).
+    fn set_bytes<const N: usize>(&mut self, at: usize, v: [u8; N]) {
+        if let Some(to) = self
+            .fixed
+            .get_mut(at..)
+            .and_then(<[u8]>::first_chunk_mut::<N>)
+        {
+            *to = v;
+        }
+    }
     pub fn set_u64(&mut self, at: usize, v: u64) {
-        self.fixed[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        self.set_bytes(at, v.to_le_bytes());
     }
     pub fn u32_at(&self, at: usize) -> u32 {
         le_u32(&self.fixed, at).unwrap_or(0)
     }
     pub fn set_u32(&mut self, at: usize, v: u32) {
-        self.fixed[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        self.set_bytes(at, v.to_le_bytes());
+    }
+    pub fn set_u16(&mut self, at: usize, v: u16) {
+        self.set_bytes(at, v.to_le_bytes());
     }
     pub fn mode(&self) -> u16 {
         le_u16(&self.fixed, I_MODE).unwrap_or(0)
@@ -322,10 +344,10 @@ impl Ino {
     }
     /// `nchildren` of a folder, the link count of anything else.
     pub fn nchildren(&self) -> i32 {
-        self.u32_at(I_NCHILD) as i32
+        self.u32_at(I_NCHILD).cast_signed()
     }
     pub fn set_nchildren(&mut self, n: i32) {
-        self.set_u32(I_NCHILD, n as u32);
+        self.set_u32(I_NCHILD, n.cast_unsigned());
     }
     pub fn field(&self, kind: u8) -> Option<&Field> {
         self.fields.iter().find(|f| f.kind == kind)
@@ -351,8 +373,12 @@ impl Ino {
             .field(X_DSTREAM)
             .map_or_else(|| vec![0u8; 40], |f| f.data.clone());
         data.resize(40, 0);
-        data[0..8].copy_from_slice(&size.to_le_bytes());
-        data[8..16].copy_from_slice(&alloc.to_le_bytes());
+        for (to, from) in data
+            .iter_mut()
+            .zip(size.to_le_bytes().into_iter().chain(alloc.to_le_bytes()))
+        {
+            *to = from;
+        }
         self.set_field(Field {
             kind: X_DSTREAM,
             flags: XF_SYSTEM_FIELD,
@@ -362,8 +388,7 @@ impl Ino {
     /// The name field, without its NUL.
     pub fn name(&self) -> Option<String> {
         let d = &self.field(X_NAME)?.data;
-        let end = d.iter().position(|&b| b == 0).unwrap_or(d.len());
-        Some(String::from_utf8_lossy(&d[..end]).into_owned())
+        Some(String::from_utf8_lossy(up_to_nul(d)).into_owned())
     }
     pub fn set_name(&mut self, name: &str) {
         let mut data = name.as_bytes().to_vec();
@@ -398,14 +423,17 @@ impl NewInode<'_> {
         };
         ino.set_u64(I_PARENT, self.parent);
         ino.set_u64(I_PRIVATE, self.id);
-        for (i, t) in self.times.iter().enumerate() {
-            ino.set_u64(I_CREATE + 8 * i, *t);
+        for (at, t) in [I_CREATE, I_MOD, I_CHANGE, I_ACCESS]
+            .into_iter()
+            .zip(self.times)
+        {
+            ino.set_u64(at, t);
         }
         ino.set_u64(I_FLAGS, self.internal_flags);
         ino.set_nchildren(self.nlink);
         ino.set_u32(I_OWNER, self.owner);
         ino.set_u32(I_GROUP, self.group);
-        ino.fixed[I_MODE..I_MODE + 2].copy_from_slice(&self.mode.to_le_bytes());
+        ino.set_u16(I_MODE, self.mode);
         ino.set_name(self.name);
         if let Some((size, alloc)) = self.dstream {
             ino.set_dstream(size, alloc);
@@ -425,7 +453,7 @@ pub(crate) fn fs_cmp(a: &[u8], b: &[u8], hashed: bool) -> Ordering {
     if ha != hb {
         return ha.cmp(&hb);
     }
-    match ha.1 as u8 {
+    match u8::try_from(ha.1).unwrap_or(0) {
         T_DIR_REC => hash::cmp_drec(a, b, hashed),
         T_FILE_EXTENT | T_SIBLING_LINK => le_u64(a, 8).cmp(&le_u64(b, 8)),
         T_XATTR => xattr_name(a).cmp(xattr_name(b)),
@@ -435,9 +463,11 @@ pub(crate) fn fs_cmp(a: &[u8], b: &[u8], hashed: bool) -> Ordering {
 
 fn xattr_name(k: &[u8]) -> &[u8] {
     let len = usize::from(le_u16(k, 8).unwrap_or(0));
-    let name = k.get(10..10 + len).unwrap_or(&[]);
-    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    &name[..end]
+    up_to_nul(
+        k.get(10..)
+            .and_then(|rest| rest.get(..len))
+            .unwrap_or_default(),
+    )
 }
 
 /// The comparator of a volume's file-system tree.

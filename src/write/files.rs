@@ -83,7 +83,9 @@ impl ExtRef {
             len: w & OBJ_ID_MASK,
             kind: w >> 60,
             owner: le_u64(val, 8).ok_or_else(|| bad("extent reference is too short"))?,
-            refcnt: le_u32(val, 16).ok_or_else(|| bad("extent reference is too short"))? as i32,
+            refcnt: le_u32(val, 16)
+                .ok_or_else(|| bad("extent reference is too short"))?
+                .cast_signed(),
         })
     }
 
@@ -94,7 +96,7 @@ impl ExtRef {
     pub fn value(&self) -> Vec<u8> {
         let mut v = (self.len | (self.kind << 60)).to_le_bytes().to_vec();
         v.extend_from_slice(&self.owner.to_le_bytes());
-        v.extend_from_slice(&(self.refcnt as u32).to_le_bytes());
+        v.extend_from_slice(&self.refcnt.cast_unsigned().to_le_bytes());
         v
     }
 
