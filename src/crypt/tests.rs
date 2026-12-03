@@ -343,3 +343,25 @@ fn decrypt_throughput() {
     println!("AES-128-XTS: {:.0} MiB/s", 256.0 / seconds);
     assert_ne!(data[0], 0x5A);
 }
+
+/// A buffer big enough to be split over threads gives the bytes the sector
+/// by sector loop gives, with an odd unit count and a first unit near the end
+/// of the numbering.
+#[test]
+fn a_big_buffer_encrypts_the_same_on_several_threads() {
+    let cipher = super::VolumeCipher::new(&super::testkit::VEK, 4096, 1).unwrap();
+    let plain: Vec<u8> = (0..(3 << 20) + 512 * 5)
+        .map(|i: usize| (i * 7 % 251) as u8)
+        .collect();
+    for first in [0u64, 12_345, u64::MAX - 3] {
+        let mut split = plain.clone();
+        cipher.encrypt(first, &mut split);
+        let mut serial = plain.clone();
+        for (i, sector) in serial.chunks_mut(512).enumerate() {
+            cipher.encrypt(first.wrapping_add(i as u64), sector);
+        }
+        assert!(split == serial, "first unit {first}");
+        cipher.decrypt(first, &mut split);
+        assert!(split == plain, "round trip from unit {first}");
+    }
+}
