@@ -622,6 +622,7 @@ mod public {
             attributes: None,
             holes: vec![4096u64..4096 * 7],
             compress: None,
+            ..atlas_fs_core::fs::NewFile::default()
         };
         let s = wr
             .create_file_with(root, "s", &mut &pattern(4096 * 3)[..], &spec, &mut go())

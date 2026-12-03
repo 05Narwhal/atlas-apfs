@@ -177,6 +177,7 @@ fn sparse_file(
         attributes: None,
         holes: holes.to_vec(),
         compress: None,
+        ..NewFile::default()
     };
     let id = wr
         .create_file_with(parent, name, &mut &stripped[..], &spec, &mut go())
