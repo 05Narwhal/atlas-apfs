@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Julian A. Loy.
 """Generates src/write/fold_table.rs from Unicode's CaseFolding.txt.
 
@@ -49,7 +49,7 @@ def ranges(points):
 def main():
     ver_a, a = parse(sys.argv[1])
     ver_b, b = parse(sys.argv[2])
-    print("// SPDX-License-Identifier: MIT OR Apache-2.0")
+    print("// SPDX-License-Identifier: GPL-3.0-or-later")
     print("// Copyright (C) 2026 Julian A. Loy.")
     print()
     print(f"//! Full case folding of Unicode {ver_a} (the C and F lines of CaseFolding.txt),")

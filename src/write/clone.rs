@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Julian A. Loy.
 
 //! Clones (design `y3-apfs-write.md` §7.2): an instant copy of a file that
