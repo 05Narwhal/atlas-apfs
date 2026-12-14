@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 26.1.1-a
 
+- Licence: MPL-2.0 (was GPL-3.0-or-later). The version moves to 26.1.1-a so the new licence is on crates.io; earlier releases keep theirs.
 - Software-encrypted volumes are read: keybags, password and personal recovery key unlock, the password hint.
 
 ## 26.0.2-a

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: MPL-2.0
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+# If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # Copyright (C) 2026 Julian A. Loy.
 """Generates src/write/fold_table.rs from Unicode's CaseFolding.txt.
 
@@ -49,7 +51,7 @@ def ranges(points):
 def main():
     ver_a, a = parse(sys.argv[1])
     ver_b, b = parse(sys.argv[2])
-    print("// SPDX-License-Identifier: GPL-3.0-or-later")
+    print("// SPDX-License-Identifier: MPL-2.0")
     print("// Copyright (C) 2026 Julian A. Loy.")
     print()
     print(f"//! Full case folding of Unicode {ver_a} (the C and F lines of CaseFolding.txt),")
