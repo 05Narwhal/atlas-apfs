@@ -17,7 +17,7 @@ authors = ["Julian A. Loy"]
 test-util = ["atlas-hfsplus/test-util"]
 
 [dependencies]
-atlas-fs-core = { version = "26.0.3-a", path = "../atlas-fs-core" }
+atlas-fs-core = { version = "26.1.0-a", path = "../atlas-fs-core" }
 # decmpfs decoding, name decomposition and the Finder flag helpers APFS shares with HFS+.
 atlas-hfsplus = { version = "26.1.0-a", path = "../atlas-hfsplus" }
 # The writer hashes directory names as APFS does: canonical decomposition (NFD) and,
