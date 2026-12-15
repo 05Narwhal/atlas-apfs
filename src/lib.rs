@@ -472,3 +472,6 @@ pub mod fuzzing {
         }
     }
 }
+
+mod capabilities;
+pub use capabilities::CAPABILITIES;

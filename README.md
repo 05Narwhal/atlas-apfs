@@ -103,3 +103,35 @@ MPL-2.0 (see [LICENSE](LICENSE)). Releases before 26.1.1-a were published under 
 | [`atlas-bitlocker`](https://github.com/05Narwhal/atlas-bitlocker) | Read BitLocker encrypted volumes: FVE metadata, password and recovery-password unlock, AES-XTS and AES-CBC sector decryption |
 
 Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentation](https://disk-atlas.julianloy.com/docs)
+## Capabilities
+
+<!-- capabilities:apfs -->
+**APFS** (filesystem)
+
+| Feature | Read | Write |
+|---|---|---|
+| Browse | generated images (`release:APFS`) | - |
+| Read data | generated images (`release:APFS`) | - |
+| Snapshots | implemented: opened as read-only views | generated images (`release:APFS`) |
+| Clones | implemented: cloned extents | generated images (`release:APFS`) |
+| Sparse files | implemented | - |
+| Compression | implemented: decmpfs through atlas-hfsplus | - |
+| Encryption | implemented: software encryption: password or recovery key; Secure Enclave keys are reported unreadable | generated images (`release:APFS Encrypted`): judged by our check and libfsapfs; no outside checker can exist |
+| Case folding | implemented: case-sensitive and case-insensitive volumes | - |
+| Extended attributes | implemented | - |
+| Multi-device | not supported: Fusion Drive containers (lane W) | - |
+| Create | - | generated images (`release:APFS`): apfsck silent; Apple's own check has not run |
+| Rename and move | - | generated images (`release:APFS`) |
+| Remove | - | generated images (`release:APFS`) |
+| Overwrite | - | generated images (`release:APFS`) |
+| Hard links | - | generated images (`release:APFS`) |
+| Check | - | generated images (`release:APFS`) |
+| Crash safety | - | generated images (`release:APFS`): every prefix of the write log |
+| Verify after write | - | not supported: built in Y5 A2 |
+| Repair inside a write | - | not supported: contract in Y5 A1, engine work later |
+
+Limits and unsupported features:
+
+- One writer serves every volume of a container (mount_apfs_writable); a single volume is not opened alone.
+- The write path has never met a Mac: Apple's check is a hand-check.
+<!-- /capabilities:apfs -->
