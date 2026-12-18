@@ -159,12 +159,14 @@ fn a_fusion_container_opened_alone_says_the_other_device_is_missing() {
     };
     assert!(why.contains("other device"), "{why}");
     // The writer refuses it as well: Fusion containers are read only.
-    let refused = crate::write_check(source(&p.main));
-    assert!(
-        matches!(refused, Err(Error::ReadOnly { .. } | Error::Unsupported(_))),
-        "{:?}",
-        refused.map(|_| ())
-    );
+    for half in [&p.main, &p.tier2] {
+        let refused = crate::write_check(source(half));
+        assert!(
+            matches!(refused, Err(Error::ReadOnly { .. } | Error::Unsupported(_))),
+            "{:?}",
+            refused.map(|_| ())
+        );
+    }
 }
 
 #[test]

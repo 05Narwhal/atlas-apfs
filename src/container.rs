@@ -453,6 +453,11 @@ impl Container {
         let block0 = read_block_zero(&*source)?;
         object::verify(&block0, 0, STRUCTURE, &[TYPE_NX_SUPERBLOCK], None)?;
         let sb0 = NxSuperblock::parse(&block0, 0)?;
+        // One half of a Fusion Drive: say so before its areas, which may
+        // point past this device, are looked at.
+        if tier2.is_none() && sb0.incompatible_features & NX_INCOMPAT_FUSION != 0 {
+            return Err(other_half_missing());
+        }
         let blocks = Arc::new(match tier2 {
             Some(tier2) => Blocks::with_tier2(source, sb0.block_size, sb0.block_count, tier2),
             None => Blocks::new(source, sb0.block_size, sb0.block_count),
@@ -613,15 +618,19 @@ fn find_candidates(
     Ok(candidates)
 }
 
+fn other_half_missing() -> Error {
+    Error::unsupported(
+        "an APFS Fusion container: the other device of the Fusion Drive is missing (open the SSD and the hard drive together)",
+    )
+}
+
 /// Checks the checkpoint `sb` closes: every map block verifies, belongs to
 /// its transaction and fits; the container object map opens.
 fn accept(blocks: &Arc<Blocks>, sb: NxSuperblock, desc: (u64, u32)) -> Result<Container> {
     let (base, n) = desc;
     let fusion = sb.incompatible_features & NX_INCOMPAT_FUSION != 0;
     if fusion && blocks.tier2.is_none() {
-        return Err(Error::unsupported(
-            "an APFS Fusion container: the other device of the Fusion Drive is missing (open the SSD and the hard drive together)",
-        ));
+        return Err(other_half_missing());
     }
     if !fusion && blocks.tier2.is_some() {
         return Err(Error::unsupported(
