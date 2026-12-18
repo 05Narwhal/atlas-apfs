@@ -35,6 +35,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "apfs_fusion"
+path = "fuzz_targets/apfs_fusion.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "apfs_write"
 path = "fuzz_targets/apfs_write.rs"
 test = false

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fusion Drives: `mount_fusion` and `mount_fusion_with` read an APFS container over its two devices, an SSD and a hard drive in either order, read only. Second-tier block addresses, the middle tree's newer copies (dirty and tenant entries) and a refusal of a write-back cache with entries not written back (`FusionOptions::allow_unflushed_cache` to read anyway). Built and tested on images made from Apple's reference; no oracle, no Mac (Y5 W1).
+- Opening one device of a Fusion container now says the other device is missing.
+
 ## 26.1.1-a
 
 - Licence: MPL-2.0. The releases up to 26.0.x were published under MIT OR Apache-2.0 and keep that licence; the version moves to 26.1.1-a so the new licence is on crates.io.

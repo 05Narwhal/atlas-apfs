@@ -616,10 +616,9 @@ impl Core {
         }
         let zeros = e.paddr == 0 || e.flags & FEXT_PREALLOCATED != 0;
         if !zeros {
-            let inside = e
-                .paddr
-                .checked_add(e.len.checked_div(bs).unwrap_or(0))
-                .is_some_and(|last| last <= self.blocks.block_count);
+            let inside = self
+                .blocks
+                .contains(e.paddr, e.len.checked_div(bs).unwrap_or(0));
             if !inside {
                 return Err(corrupt(
                     "file-system tree",
@@ -731,7 +730,7 @@ impl ExtentSource {
     fn read_into(&self, offset: u64, buf: &mut [u8], bulk: bool) -> Result<()> {
         check_range(offset, buf.len(), self.len)?;
         let bs = u64::from(self.blocks.block_size);
-        let source = self.blocks.source();
+        let blocks = &self.blocks;
         let mut pos = offset;
         let mut done = 0usize;
         // Each pass fills at least one byte: every branch below has n >= 1.
@@ -778,13 +777,7 @@ impl ExtentSource {
                 None => chunk.fill(0),
                 Some(None) => return Err(bad_record(self.id, "file extent address overflows")),
                 Some(Some((byte, within, unit))) => {
-                    let read = |at: u64, out: &mut [u8]| {
-                        if bulk {
-                            source.read_bulk(at, out)
-                        } else {
-                            source.read_at(at, out)
-                        }
-                    };
+                    let read = |at: u64, out: &mut [u8]| blocks.read_bytes(at, out, bulk);
                     match (&self.cipher, unit) {
                         (Some(cipher), Some(unit)) => {
                             read_decrypted(cipher, unit, byte, within, chunk, &read)?;

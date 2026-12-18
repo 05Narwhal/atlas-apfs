@@ -81,6 +81,13 @@ pub mod check;
 mod check_records;
 pub(crate) mod container;
 pub(crate) mod crypt;
+mod fusion;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+#[allow(missing_docs, clippy::new_without_default)]
+pub mod fusion_testkit;
+#[cfg(test)]
+mod fusion_tests;
 #[cfg(test)]
 mod fuzz_seeds;
 pub(crate) mod object;
@@ -101,6 +108,7 @@ pub mod volume;
 #[allow(dead_code, reason = "built ahead of its wiring (units A3 and A7)")]
 pub(crate) mod write;
 
+pub use fusion::FusionOptions;
 pub use volume::Volume;
 pub use write::mount::{ApfsWrite, WriteOptions, WriteVolume, mount_writable, write_check};
 pub use write::volume::VolumeWrite;
@@ -116,6 +124,36 @@ use volume::ApfsSuperblock;
 /// cannot be read is returned as [`VolumeState::Failed`] beside the others.
 pub fn mount(source: Arc<dyn BlockSource>) -> Result<Vec<ContainerVolume>> {
     let container = Container::open(source)?;
+    Ok(container
+        .superblock
+        .fs_oids
+        .iter()
+        .enumerate()
+        .map(|(slot, &oid)| open_slot(&container, slot, oid))
+        .collect())
+}
+
+/// Opens the Fusion container on two devices, an SSD and a hard drive in either
+/// order, and every volume in it: [`mount`] for a Fusion Drive. Read only. A
+/// write-back cache with entries not written back yet is refused, see
+/// [`mount_fusion_with`].
+///
+/// Fails only when the container itself cannot be opened; a volume that
+/// cannot be read is returned as [`VolumeState::Failed`] beside the others.
+pub fn mount_fusion(
+    first: Arc<dyn BlockSource>,
+    second: Arc<dyn BlockSource>,
+) -> Result<Vec<ContainerVolume>> {
+    mount_fusion_with(first, second, FusionOptions::default())
+}
+
+/// [`mount_fusion`] with [`FusionOptions`].
+pub fn mount_fusion_with(
+    first: Arc<dyn BlockSource>,
+    second: Arc<dyn BlockSource>,
+    options: FusionOptions,
+) -> Result<Vec<ContainerVolume>> {
+    let container = Container::open_fusion(first, second, options)?;
     Ok(container
         .superblock
         .fs_oids
@@ -456,6 +494,67 @@ pub mod fuzzing {
     pub fn keybag(data: &[u8]) {
         super::crypt::fuzz_keybag(data);
         super::crypt::fuzz_blob(data);
+    }
+
+    /// Opens `data` (a little-endian `u32` length, the main device of that
+    /// length, then the second device) as a Fusion Drive, allowing an unflushed
+    /// cache, and reads every file of every volume it can list. Errors are
+    /// fine; a panic is the bug.
+    pub fn fusion(data: &[u8]) {
+        use atlas_fs_core::fs::{DirBatch, DirProgress, NodeId, Stream, VolumeState};
+
+        let Some((head, rest)) = data.split_at_checked(4) else {
+            return;
+        };
+        let cut = u32::from_le_bytes(head.try_into().unwrap_or([0; 4])) as usize;
+        let (a, b) = rest.split_at(cut.min(rest.len()));
+        let Ok(volumes) = super::mount_fusion_with(
+            Arc::new(MemSource::new(a)),
+            Arc::new(MemSource::new(b)),
+            super::FusionOptions {
+                allow_unflushed_cache: true,
+            },
+        ) else {
+            return;
+        };
+        for v in volumes {
+            let VolumeState::Ready(fs) = v.state else {
+                continue;
+            };
+            let Ok(mut dir) = fs.read_dir(NodeId(2)) else {
+                continue;
+            };
+            let mut batch = DirBatch::new();
+            let mut nodes = Vec::new();
+            for _ in 0..64 {
+                batch.clear();
+                let Ok(progress) = dir.next_batch(&mut batch, 16) else {
+                    break;
+                };
+                nodes.extend(batch.iter().map(|e| e.node));
+                if progress == DirProgress::Done {
+                    break;
+                }
+            }
+            for node in nodes.into_iter().take(64) {
+                if let Ok(src) = fs.open(node, Stream::Data) {
+                    let mut buf = vec![0u8; 8192];
+                    let len = src.len().min(1 << 20);
+                    let mut at = 0u64;
+                    while at < len {
+                        let left = usize::try_from(len.saturating_sub(at)).unwrap_or(usize::MAX);
+                        let Some(part) = buf.get_mut(..left.min(8192)) else {
+                            break;
+                        };
+                        let n = part.len() as u64;
+                        if src.read_at(at, part).is_err() {
+                            break;
+                        }
+                        at = at.saturating_add(n);
+                    }
+                }
+            }
+        }
     }
 
     /// Opens the container in `data` and resolves every volume through its

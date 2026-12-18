@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use super::btree::NodeCache;
 use super::bytes::{array, le_u32, le_u64, len64};
+use super::fusion::{self, FusionOptions, Tier2};
 use super::object::{self, ObjHeader, TYPE_CHECKPOINT_MAP, TYPE_NX_SUPERBLOCK};
 use super::omap::Omap;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
@@ -53,6 +54,8 @@ pub(crate) struct Blocks {
     /// Blocks readable: the superblock's count, clamped to the source.
     pub block_count: u64,
     pub(crate) nodes: NodeCache,
+    /// The second device of a Fusion container.
+    pub(crate) tier2: Option<Tier2>,
 }
 
 impl Blocks {
@@ -64,10 +67,143 @@ impl Blocks {
             nodes: NodeCache::new(block_size),
             source,
             block_size,
+            tier2: None,
         }
     }
 
+    /// [`Self::new`] for a Fusion container: `source` is the main device and
+    /// `tier2` the second one.
+    pub fn with_tier2(
+        source: Arc<dyn BlockSource>,
+        block_size: u32,
+        claimed: u64,
+        tier2: Arc<dyn BlockSource>,
+    ) -> Self {
+        let mut blocks = Self::new(source, block_size, claimed);
+        blocks.tier2 = Some(Tier2::new(tier2, block_size));
+        blocks
+    }
+
+    /// True when `n` blocks from block address `paddr` lie inside the
+    /// container: on the main device, or on the second one of a Fusion
+    /// container.
+    pub fn contains(&self, paddr: u64, n: u64) -> bool {
+        match &self.tier2 {
+            Some(t) if paddr >= t.marker => paddr
+                .saturating_sub(t.marker)
+                .checked_add(n)
+                .is_some_and(|end| end <= t.blocks),
+            _ => paddr
+                .checked_add(n)
+                .is_some_and(|end| end <= self.block_count),
+        }
+    }
+
+    /// Reads `buf` from byte `byte` of the container's address space (a block
+    /// address times the block size), on either device. File content comes
+    /// this way, in `bulk` reads for the large ones.
+    pub fn read_bytes(&self, byte: u64, buf: &mut [u8], bulk: bool) -> Result<()> {
+        let size = u64::from(self.block_size).max(1);
+        if let Some(t) = &self.tier2
+            && byte.checked_div(size).unwrap_or(0) >= t.marker
+        {
+            let base = t.marker.saturating_mul(size);
+            return self.read_tier2_bytes(t, byte.saturating_sub(base), buf, bulk);
+        }
+        if bulk {
+            self.source.read_bulk(byte, buf)
+        } else {
+            self.source.read_at(byte, buf)
+        }
+    }
+
+    /// A read of the second device: the marker stripped.
+    fn read_tier2(&self, tier2: &Tier2, paddr: u64, buf: &mut [u8]) -> Result<()> {
+        let size = u64::from(self.block_size).max(1);
+        let n = len64(buf.len()).div_ceil(size);
+        let rel = paddr.saturating_sub(tier2.marker);
+        if !self.contains(paddr, n) {
+            return Err(corrupt_at(
+                "container",
+                paddr,
+                CorruptKind::OutOfRange {
+                    field: "block address",
+                    value: rel,
+                    limit_name: "second-device blocks",
+                    limit: tier2.blocks,
+                },
+            ));
+        }
+        self.read_tier2_bytes(tier2, rel.saturating_mul(size), buf, false)
+    }
+
+    /// `buf` from byte `rel` of the second device, then every run the middle
+    /// tree says is newer on the main device taken from there.
+    fn read_tier2_bytes(&self, tier2: &Tier2, rel: u64, buf: &mut [u8], bulk: bool) -> Result<()> {
+        let size = u64::from(self.block_size).max(1);
+        let len = len64(buf.len());
+        let end = rel
+            .checked_add(len)
+            .filter(|e| *e <= tier2.blocks.saturating_mul(size));
+        let Some(end) = end else {
+            return Err(corrupt_at(
+                "container",
+                rel.checked_div(size).unwrap_or(0),
+                CorruptKind::OutOfRange {
+                    field: "byte address",
+                    value: rel,
+                    limit_name: "second-device bytes",
+                    limit: tier2.blocks.saturating_mul(size),
+                },
+            ));
+        };
+        let overlay = tier2.overlay.get().ok_or_else(|| {
+            Error::unsupported(
+                "a block of the Fusion Drive's second device is needed before its cache mapping is read",
+            )
+        })?;
+        if bulk {
+            tier2.source.read_bulk(rel, buf)?;
+        } else {
+            tier2.source.read_at(rel, buf)?;
+        }
+        let first_block = rel.checked_div(size).unwrap_or(0);
+        let first = overlay.partition_point(|r| r.start.saturating_add(r.len) <= first_block);
+        for r in overlay.iter().skip(first) {
+            let (r_from, r_to) = (
+                r.start.saturating_mul(size),
+                r.start.saturating_add(r.len).saturating_mul(size),
+            );
+            if r_from >= end {
+                break;
+            }
+            let from = r_from.max(rel);
+            let to = r_to.min(end);
+            let bad = || {
+                corrupt_at(
+                    "container",
+                    r.main,
+                    CorruptKind::Other("a cached run of the second device does not fit"),
+                )
+            };
+            let at = usize::try_from(from.saturating_sub(rel)).map_err(|_| bad())?;
+            let n = usize::try_from(to.saturating_sub(from)).map_err(|_| bad())?;
+            let part = buf.get_mut(at..at.saturating_add(n)).ok_or_else(bad)?;
+            let main = r
+                .main
+                .saturating_mul(size)
+                .saturating_add(from.saturating_sub(r_from));
+            if self.contains(r.main, r.len) {
+                self.source.read_at(main, part)?;
+            } else {
+                return Err(bad());
+            }
+        }
+        Ok(())
+    }
+
     /// The source the container was opened on.
+    #[allow(dead_code, reason = "the test builders read the image through it")]
     pub fn source(&self) -> &Arc<dyn BlockSource> {
         &self.source
     }
@@ -75,6 +211,11 @@ impl Blocks {
     /// Fills `buf` from block `paddr` on. `buf` may span several blocks; all
     /// of them must lie inside the container.
     pub fn read(&self, paddr: u64, buf: &mut [u8]) -> Result<()> {
+        if let Some(tier2) = &self.tier2
+            && paddr >= tier2.marker
+        {
+            return self.read_tier2(tier2, paddr, buf);
+        }
         let size = u64::from(self.block_size);
         let blocks = len64(buf.len()).div_ceil(size.max(1));
         let inside = paddr
@@ -126,6 +267,12 @@ pub(crate) struct NxSuperblock {
     pub keylocker: (u64, u64),
     /// `nx_flags`.
     pub flags: u64,
+    /// `nx_fusion_uuid`.
+    pub fusion_uuid: [u8; 16],
+    /// `nx_fusion_mt_oid`: the root of the Fusion middle tree.
+    pub fusion_mt_oid: u64,
+    /// `nx_fusion_wbc_oid`: the write-back cache state, an ephemeral object.
+    pub fusion_wbc_oid: u64,
 }
 
 impl NxSuperblock {
@@ -197,6 +344,9 @@ impl NxSuperblock {
                 le_u64(block, 1304).ok_or_else(short)?,
             ),
             flags: le_u64(block, 1264).ok_or_else(short)?,
+            fusion_uuid: array(block, 1280).ok_or_else(short)?,
+            fusion_mt_oid: le_u64(block, 1352).ok_or_else(short)?,
+            fusion_wbc_oid: le_u64(block, 1360).ok_or_else(short)?,
         })
     }
 }
@@ -245,10 +395,68 @@ impl Container {
     /// Opens the container in `source`: reads block 0, then chooses the
     /// newest checkpoint whose maps and object map verify (§3.3).
     pub fn open(source: Arc<dyn BlockSource>) -> Result<Arc<Self>> {
+        Self::open_inner(source, None, FusionOptions::default())
+    }
+
+    /// Opens the Fusion container on two devices, given in either order: the
+    /// two superblocks' Fusion UUIDs say which is the main device, and the
+    /// order that gives a checkpoint that verifies decides when they do not.
+    pub fn open_fusion(
+        first: Arc<dyn BlockSource>,
+        second: Arc<dyn BlockSource>,
+        options: FusionOptions,
+    ) -> Result<Arc<Self>> {
+        let head = |source: &Arc<dyn BlockSource>| -> Result<NxSuperblock> {
+            let block0 = read_block_zero(&**source)?;
+            object::verify(&block0, 0, STRUCTURE, &[TYPE_NX_SUPERBLOCK], None)?;
+            NxSuperblock::parse(&block0, 0)
+        };
+        let (a, b) = (head(&first)?, head(&second)?);
+        for sb in [&a, &b] {
+            if sb.incompatible_features & NX_INCOMPAT_FUSION == 0 {
+                return Err(Error::unsupported(
+                    "this is not a Fusion Drive: a device of it has no Fusion feature",
+                ));
+            }
+        }
+        let Some(first_is_main) = fusion::main_hint(&a.fusion_uuid, &b.fusion_uuid) else {
+            return Err(Error::unsupported(
+                "these two devices are not the halves of one Fusion Drive (their Fusion UUIDs differ)",
+            ));
+        };
+        if a.block_size != b.block_size {
+            return Err(Error::unsupported(
+                "the two devices of this Fusion Drive have different block sizes",
+            ));
+        }
+        let order = if first_is_main {
+            [(&first, &second), (&second, &first)]
+        } else {
+            [(&second, &first), (&first, &second)]
+        };
+        let mut last = None;
+        for (main, tier2) in order {
+            match Self::open_inner(Arc::clone(main), Some(Arc::clone(tier2)), options) {
+                Ok(container) => return Ok(container),
+                Err(e @ (Error::Io { .. } | Error::AccessDenied { .. })) => return Err(e),
+                Err(e) => last = last.or(Some(e)),
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::unsupported("a Fusion Drive that cannot be opened")))
+    }
+
+    fn open_inner(
+        source: Arc<dyn BlockSource>,
+        tier2: Option<Arc<dyn BlockSource>>,
+        options: FusionOptions,
+    ) -> Result<Arc<Self>> {
         let block0 = read_block_zero(&*source)?;
         object::verify(&block0, 0, STRUCTURE, &[TYPE_NX_SUPERBLOCK], None)?;
         let sb0 = NxSuperblock::parse(&block0, 0)?;
-        let blocks = Arc::new(Blocks::new(source, sb0.block_size, sb0.block_count));
+        let blocks = Arc::new(match tier2 {
+            Some(tier2) => Blocks::with_tier2(source, sb0.block_size, sb0.block_count, tier2),
+            None => Blocks::new(source, sb0.block_size, sb0.block_count),
+        });
         let desc = descriptor_area(&blocks, &sb0)?;
 
         let mut candidates = find_candidates(&blocks, &sb0, desc)?;
@@ -268,13 +476,19 @@ impl Container {
                 }
             };
             match accept(&blocks, sb, desc) {
-                Ok(container) => return Ok(Arc::new(container)),
+                Ok(container) => {
+                    fusion::finish(&container, options)?;
+                    return Ok(Arc::new(container));
+                }
                 Err(e) => last_error = Some(e),
             }
         }
         // Block 0 under the same test.
         match accept(&blocks, sb0, desc) {
-            Ok(container) => Ok(Arc::new(container)),
+            Ok(container) => {
+                fusion::finish(&container, options)?;
+                Ok(Arc::new(container))
+            }
             Err(e) => Err(last_error.unwrap_or(e)),
         }
     }
@@ -403,15 +617,23 @@ fn find_candidates(
 /// its transaction and fits; the container object map opens.
 fn accept(blocks: &Arc<Blocks>, sb: NxSuperblock, desc: (u64, u32)) -> Result<Container> {
     let (base, n) = desc;
-    if sb.incompatible_features & NX_INCOMPAT_FUSION != 0 {
-        return Err(Error::unsupported("an APFS Fusion container"));
+    let fusion = sb.incompatible_features & NX_INCOMPAT_FUSION != 0;
+    if fusion && blocks.tier2.is_none() {
+        return Err(Error::unsupported(
+            "an APFS Fusion container: the other device of the Fusion Drive is missing (open the SSD and the hard drive together)",
+        ));
+    }
+    if !fusion && blocks.tier2.is_some() {
+        return Err(Error::unsupported(
+            "a second device was given, but this APFS container is not a Fusion container",
+        ));
     }
     if sb.incompatible_features & NX_INCOMPAT_VERSION1 != 0 {
         return Err(Error::unsupported(
             "a pre-release (version 1) APFS container",
         ));
     }
-    if sb.incompatible_features != NX_INCOMPAT_VERSION2 {
+    if sb.incompatible_features & !NX_INCOMPAT_FUSION != NX_INCOMPAT_VERSION2 {
         return Err(Error::unsupported(format!(
             "this APFS container uses a feature newer than this reader (incompatible features {:#x})",
             sb.incompatible_features

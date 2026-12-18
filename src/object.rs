@@ -52,6 +52,10 @@ pub(crate) const TYPE_SNAPMETATREE: u16 = 0x10;
 pub(crate) const TYPE_OMAP_TREE: u16 = 0xB;
 /// Sealed-volume file-extent tree (a B-tree subtype).
 pub(crate) const TYPE_FEXT_TREE: u16 = 0x1F;
+/// The Fusion middle tree (a B-tree subtype).
+pub(crate) const TYPE_FUSION_MT: u16 = 0x15;
+/// The state of a Fusion write-back cache.
+pub(crate) const TYPE_FUSION_WBC: u16 = 0x16;
 
 /// `2^32 - 1`, the Fletcher-64 modulus.
 const MOD: u64 = 0xFFFF_FFFF;

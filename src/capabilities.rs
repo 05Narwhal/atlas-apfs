@@ -17,7 +17,9 @@ const APFS_READ: &[Cell] = &[
         Cell::new(F::Encryption, L::Implemented).note("software encryption: password or recovery key; Secure Enclave keys are reported unreadable"),
         Cell::new(F::CaseFolding, L::Implemented).note("case-sensitive and case-insensitive volumes"),
         Cell::new(F::Xattrs, L::Implemented),
-        Cell::new(F::MultiDevice, L::NotSupported).note("Fusion Drive containers (lane W)"),
+        Cell::new(F::MultiDevice, L::GeneratedImages)
+            .proof("test:files_on_the_second_device_read_whichever_order_the_devices_come_in")
+            .note("Fusion Drive: SSD and hard drive read as one container (second-tier addresses, the middle tree's newer copies); images built from Apple's reference, no oracle (no Mac); a write-back cache with entries not written back is refused"),
 ];
 
 const APFS_WRITE: &[Cell] = &[

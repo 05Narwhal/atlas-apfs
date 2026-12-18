@@ -13,6 +13,7 @@ APFS is the filesystem of modern Macs, iPhones and iPads. `atlas-apfs` mounts an
 - **Sparse and cloned extents**.
 - **Encrypted volumes** (software encryption, as Disk Utility makes on external disks): `VolumeState::Locked`, opened with the password or personal recovery key, with the password hint; volumes keyed by a Mac's Secure Enclave are reported as unreadable. Reading only.
 - **Snapshots**, opened as read-only views.
+- **Fusion Drives**: `mount_fusion(ssd, hdd)` reads the container over both devices (in either order), read only. Built and tested on images made from Apple's reference; no Mac made them, so a real Fusion Drive is a hand-check.
 - **decmpfs compressed files**, through `atlas-hfsplus`.
 - A volume that cannot be read is reported as `VolumeState::Failed` beside the others, so one bad volume does not hide the rest.
 
@@ -119,7 +120,7 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Encryption | implemented: software encryption: password or recovery key; Secure Enclave keys are reported unreadable | generated images (`release:APFS Encrypted`): judged by our check and libfsapfs; no outside checker can exist |
 | Case folding | implemented: case-sensitive and case-insensitive volumes | - |
 | Extended attributes | implemented | - |
-| Multi-device | not supported: Fusion Drive containers (lane W) | - |
+| Multi-device | generated images (`test:files_on_the_second_device_read_whichever_order_the_devices_come_in`): Fusion Drive: SSD and hard drive read as one container (second-tier addresses, the middle tree's newer copies); images built from Apple's reference, no oracle (no Mac); a write-back cache with entries not written back is refused | - |
 | Create | - | generated images (`release:APFS`): apfsck silent; Apple's own check has not run |
 | Rename and move | - | generated images (`release:APFS`) |
 | Remove | - | generated images (`release:APFS`) |
