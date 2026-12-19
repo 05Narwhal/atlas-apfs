@@ -517,6 +517,34 @@ impl Container {
 }
 
 /// Reads block 0 at its own block size.
+/// The identifier both halves of a Fusion Drive share, when `source` starts
+/// with the superblock of one: `nx_fusion_uuid` with the bit that tells the
+/// halves apart cleared (at either end, see [`fusion::main_hint`]). `None` for
+/// anything else, an APFS container on one device included.
+pub(crate) fn fusion_set(source: &dyn BlockSource) -> Result<Option<[u8; 16]>> {
+    if source.len() < u64::from(MIN_BLOCK_SIZE) {
+        return Ok(None);
+    }
+    let mut magic = [0u8; 4];
+    source.read_at(32, &mut magic)?;
+    if &magic != b"NXSB" {
+        return Ok(None);
+    }
+    let block0 = read_block_zero(source)?;
+    object::verify(&block0, 0, STRUCTURE, &[TYPE_NX_SUPERBLOCK], None)?;
+    let sb = NxSuperblock::parse(&block0, 0)?;
+    if sb.incompatible_features & NX_INCOMPAT_FUSION == 0 {
+        return Ok(None);
+    }
+    let mut id = sb.fusion_uuid;
+    for end in [0, 15] {
+        if let Some(byte) = id.get_mut(end) {
+            *byte &= 0x7f;
+        }
+    }
+    Ok(Some(id))
+}
+
 fn read_block_zero(source: &dyn BlockSource) -> Result<Vec<u8>> {
     let mut head = vec![0u8; MIN_BLOCK_SIZE as usize];
     if source.len() < u64::from(MIN_BLOCK_SIZE) {

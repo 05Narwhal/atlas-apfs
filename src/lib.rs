@@ -133,6 +133,13 @@ pub fn mount(source: Arc<dyn BlockSource>) -> Result<Vec<ContainerVolume>> {
         .collect())
 }
 
+/// Says whether `source` (a partition or a whole image) is one half of a Fusion
+/// Drive, and of which: both halves give the same identifier. Reads only the
+/// first block. `Ok(None)` for anything else.
+pub fn fusion_set(source: &dyn BlockSource) -> Result<Option<[u8; 16]>> {
+    container::fusion_set(source)
+}
+
 /// Opens the Fusion container on two devices, an SSD and a hard drive in either
 /// order, and every volume in it: [`mount`] for a Fusion Drive. Read only. A
 /// write-back cache with entries not written back yet is refused, see

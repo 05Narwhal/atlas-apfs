@@ -310,3 +310,17 @@ fn the_fuzz_entry_takes_short_and_oversized_input() {
     data[..4].copy_from_slice(&u32::MAX.to_le_bytes());
     crate::fuzzing::fusion(&data);
 }
+
+#[test]
+fn both_halves_name_the_same_set_and_nothing_else_does() {
+    for high_bit_first in [false, true] {
+        let p = pair(Wbc::Clean, false, |o| o.high_bit_first = high_bit_first);
+        let main = crate::fusion_set(&*source(&p.main)).unwrap();
+        assert!(main.is_some());
+        assert_eq!(main, crate::fusion_set(&*source(&p.tier2)).unwrap());
+    }
+    let (single, _) = sample(Wbc::Clean, false);
+    assert_eq!(crate::fusion_set(&*source(&single.image)).unwrap(), None);
+    assert_eq!(crate::fusion_set(&*source(&[0u8; 8192])).unwrap(), None);
+    assert_eq!(crate::fusion_set(&*source(&[0u8; 16])).unwrap(), None);
+}
