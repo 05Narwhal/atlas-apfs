@@ -103,6 +103,22 @@ fn expected_moved() -> Vec<u8> {
     v
 }
 
+/// Writes the seeds of the `apfs_fusion` fuzz target, in its input layout:
+/// `ATLAS_APFS_FUZZ_SEEDS=<dir> cargo test --lib write_fusion_seeds -- --ignored`.
+#[test]
+#[ignore = "writes files"]
+fn write_fusion_seeds() {
+    let dir = std::path::PathBuf::from(std::env::var("ATLAS_APFS_FUZZ_SEEDS").expect("folder"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, with_cache) in [("clean", false), ("cached", true)] {
+        let p = pair(Wbc::Clean, with_cache, |_| {});
+        let mut seed = u32::try_from(p.main.len()).unwrap().to_le_bytes().to_vec();
+        seed.extend_from_slice(&p.main);
+        seed.extend_from_slice(&p.tier2);
+        std::fs::write(dir.join(name), seed).unwrap();
+    }
+}
+
 #[test]
 fn files_on_the_second_device_read_whichever_order_the_devices_come_in() {
     for high_bit_first in [false, true] {
