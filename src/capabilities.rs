@@ -10,7 +10,9 @@ use atlas_fs_core::capability::{Capabilities, Cell, Feature as F, Kind, Level as
 const APFS_READ: &[Cell] = &[
         Cell::new(F::Browse, L::GeneratedImages).proof("release:APFS"),
         Cell::new(F::ReadData, L::GeneratedImages).proof("release:APFS"),
-        Cell::new(F::Snapshots, L::Implemented).note("opened as read-only views"),
+        Cell::new(F::Snapshots, L::GeneratedImages)
+            .proof("test:a_snapshot_is_listed_and_reads_back")
+            .note("opened as read-only views; files are restored by copying them out or into the volume"),
         Cell::new(F::Clones, L::Implemented).note("cloned extents"),
         Cell::new(F::SparseFiles, L::Implemented),
         Cell::new(F::Compression, L::Implemented).note("decmpfs through atlas-hfsplus"),
@@ -30,8 +32,12 @@ const APFS_WRITE: &[Cell] = &[
     Cell::new(F::Remove, L::GeneratedImages).proof("release:APFS"),
     Cell::new(F::Overwrite, L::GeneratedImages).proof("release:APFS"),
     Cell::new(F::HardLinks, L::GeneratedImages).proof("release:APFS"),
-    Cell::new(F::Clones, L::GeneratedImages).proof("release:APFS"),
-    Cell::new(F::Snapshots, L::GeneratedImages).proof("release:APFS"),
+    Cell::new(F::Clones, L::GeneratedImages)
+        .proof("release:APFS")
+        .note("a copy inside one volume shares its blocks; volumes of one container share none, and a file of more than 4,096 extents is copied byte for byte"),
+    Cell::new(F::Snapshots, L::GeneratedImages)
+        .proof("release:APFS")
+        .note("kept unchanged while the volume is written; snapshots are never created or deleted"),
     Cell::new(F::Encryption, L::GeneratedImages)
         .proof("release:APFS Encrypted")
         .note("judged by our check and libfsapfs; no outside checker can exist"),

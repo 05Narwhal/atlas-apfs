@@ -12,7 +12,7 @@ APFS is the filesystem of modern Macs, iPhones and iPads. `atlas-apfs` mounts an
 - **Case-sensitive and case-insensitive** volumes, and **sealed** (system) volumes.
 - **Sparse and cloned extents**.
 - **Encrypted volumes** (software encryption, as Disk Utility makes on external disks): `VolumeState::Locked`, opened with the password or personal recovery key, with the password hint; volumes keyed by a Mac's Secure Enclave are reported as unreadable. Reading only.
-- **Snapshots**, opened as read-only views.
+- **Snapshots**, opened as read-only views. A writable volume keeps them unchanged; none is created or deleted.
 - **Fusion Drives**: `mount_fusion(ssd, hdd)` reads the container over both devices (in either order), read only. Built and tested on images made from Apple's reference; no Mac made them, so a real Fusion Drive is a hand-check.
 - **decmpfs compressed files**, through `atlas-hfsplus`.
 - A volume that cannot be read is reported as `VolumeState::Failed` beside the others, so one bad volume does not hide the rest.
@@ -113,8 +113,8 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 |---|---|---|
 | Browse | generated images (`release:APFS`) | - |
 | Read data | generated images (`release:APFS`) | - |
-| Snapshots | implemented: opened as read-only views | generated images (`release:APFS`) |
-| Clones | implemented: cloned extents | generated images (`release:APFS`) |
+| Snapshots | generated images (`test:a_snapshot_is_listed_and_reads_back`): opened as read-only views; files are restored by copying them out or into the volume | generated images (`release:APFS`): kept unchanged while the volume is written; snapshots are never created or deleted |
+| Clones | implemented: cloned extents | generated images (`release:APFS`): a copy inside one volume shares its blocks; volumes of one container share none, and a file of more than 4,096 extents is copied byte for byte |
 | Sparse files | implemented | - |
 | Compression | implemented: decmpfs through atlas-hfsplus | - |
 | Encryption | implemented: software encryption: password or recovery key; Secure Enclave keys are reported unreadable | generated images (`release:APFS Encrypted`): judged by our check and libfsapfs; no outside checker can exist |

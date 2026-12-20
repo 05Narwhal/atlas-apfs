@@ -61,6 +61,8 @@ pub struct VolumeWrite {
     read_only: bool,
     /// Set for an unlocked encrypted volume: the view reads through it.
     cipher: Option<Arc<VolumeCipher>>,
+    /// Set when the view is one snapshot of the volume. It only reads.
+    snapshot: Option<u64>,
 }
 
 fn now_ns() -> u64 {
@@ -118,6 +120,7 @@ impl VolumeWrite {
             view: Mutex::new(View { xid, fs }),
             read_only,
             cipher,
+            snapshot: None,
         }))
     }
 
@@ -130,17 +133,25 @@ impl VolumeWrite {
 
     /// The reader on the newest checkpoint, after committing what the open
     /// transaction holds.
+    ///
+    /// A snapshot holds nothing of the open transaction and commits nothing, but it is read
+    /// through the volume's object map, which is copied on write: it too is mounted again after
+    /// a commit, or the blocks of the map it was opened on would come back with other content.
     fn reader(&self) -> Result<Arc<dyn FileSystem>> {
         let xid = {
             let mut w = self.shared.lock();
-            if w.is_dirty() {
+            if self.snapshot.is_none() && w.is_dirty() {
                 w.commit(false)?;
             }
             w.xid()
         };
         let mut v = self.view.lock().unwrap_or_else(PoisonError::into_inner);
         if v.xid != xid {
-            v.fs = mount_view(&self.shared.target, self.index, self.cipher.as_ref())?;
+            let fs = mount_view(&self.shared.target, self.index, self.cipher.as_ref())?;
+            v.fs = match self.snapshot {
+                Some(id) => fs.open_snapshot(id)?,
+                None => fs,
+            };
             v.xid = xid;
         }
         Ok(Arc::clone(&v.fs))
@@ -196,7 +207,17 @@ impl FileSystem for VolumeWrite {
         self.reader()?.snapshots()
     }
     fn open_snapshot(&self, id: u64) -> Result<Arc<dyn FileSystem>> {
-        self.reader()?.open_snapshot(id)
+        let fs = self.reader()?.open_snapshot(id)?;
+        let xid = self.view.lock().unwrap_or_else(PoisonError::into_inner).xid;
+        Ok(Arc::new(Self {
+            shared: Arc::clone(&self.shared),
+            index: self.index,
+            oid: self.oid,
+            view: Mutex::new(View { xid, fs }),
+            read_only: true,
+            cipher: self.cipher.clone(),
+            snapshot: Some(id),
+        }))
     }
     fn scan(&self, visit: &mut dyn FnMut(ScanEntry<'_>) -> ControlFlow<()>) -> Result<ScanSummary> {
         self.reader()?.scan(visit)

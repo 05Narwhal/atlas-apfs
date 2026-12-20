@@ -4,6 +4,7 @@
 
 - Fusion Drives: `mount_fusion` and `mount_fusion_with` read an APFS container over its two devices, an SSD and a hard drive in either order, read only. Second-tier block addresses, the middle tree's newer copies (dirty and tenant entries) and a refusal of a write-back cache with entries not written back (`FusionOptions::allow_unflushed_cache` to read anyway). Built and tested on images made from Apple's reference; no oracle, no Mac (Y5 W1).
 - Opening one device of a Fusion container now says the other device is missing.
+- A snapshot opened through a writable volume is mounted again after each commit: the volume's object map is copied on write, so a view held on the old one read blocks that had since been reused (errors, or wrong data) once the volume was written on (Y5 N3).
 
 ## 26.1.1-a
 

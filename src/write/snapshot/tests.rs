@@ -9,9 +9,10 @@
 use super::*;
 use crate::write::fs::ROOT_ID;
 use crate::write::fs::tests::{checked, mkdir, pattern, put, read_all, reader_fs};
+use crate::write::mount::{WriteOptions, mount_writable};
 use crate::write::testkit::Sparse;
 use crate::write::tx::ContainerWriter;
-use atlas_fs_core::fs::NodeId;
+use atlas_fs_core::fs::{FileSystem, NewTimes, NodeId};
 
 const NOW: u64 = 1_700_000_000_000_000_000;
 
@@ -315,4 +316,77 @@ fn real_variants_of_the_scenario() {
         w.commit(false).unwrap();
         w.operate(1026, NOW, |op| op.remove(f)).unwrap();
     });
+}
+
+/// Y5 N3: a snapshot opened through a writer reads the same after the volume is written on.
+/// The volume's object map is copied on write under it, and the blocks its old nodes were in
+/// come back with other content; a view held on the old map then finds garbage there.
+#[test]
+fn an_open_snapshot_survives_later_writes() {
+    let t = Sparse::fixture();
+    let mut setup = ContainerWriter::open(t.clone()).unwrap();
+    let dir = mkdir(&mut setup, NodeId(ROOT_ID), "many").unwrap();
+    // Enough items that the volume's object map has more than one level.
+    let mut files = Vec::new();
+    for i in 0..3000 {
+        let name = format!("file-{i:05}-with-a-long-name-so-the-nodes-fill-up");
+        files.push((name.clone(), mkdir(&mut setup, dir, &name).unwrap()));
+        if i % 500 == 499 {
+            setup.commit(false).unwrap();
+        }
+    }
+    setup.commit(false).unwrap();
+    let xid = setup
+        .operate(1026, NOW, |op| op.take_snapshot("held"))
+        .unwrap();
+    setup.commit(false).unwrap();
+    drop(setup);
+    let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let volume = w.volume(0).unwrap();
+    let fs: &dyn FileSystem = volume.as_ref();
+    let write = fs.writer().unwrap();
+    let times = NewTimes::default();
+    let held = fs.open_snapshot(xid).unwrap();
+    // Fill the device, so that the next blocks come out of the holes left behind.
+    let mut filled = Vec::new();
+    for size in [4 << 20, 1 << 20, 64 << 10, 4 << 10] {
+        let data = pattern(size, 9);
+        loop {
+            let name = format!("fill{}", filled.len());
+            let Ok(node) =
+                write.create_file(dir, &name, &mut &data[..], size as u64, &times, &mut |_| {
+                    std::ops::ControlFlow::Continue(())
+                })
+            else {
+                break;
+            };
+            filled.push(node);
+            w.commit().unwrap();
+        }
+    }
+    for node in filled.iter().rev().take(24) {
+        write.remove(*node).unwrap();
+    }
+    w.commit().unwrap();
+    for i in 0..300 {
+        let data = pattern(3_000, 1);
+        let made = write.create_file(
+            dir,
+            &format!("churn{i}"),
+            &mut &data[..],
+            3_000,
+            &times,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+        );
+        if let Ok(node) = made {
+            w.commit().unwrap();
+            write.remove(node).unwrap();
+        }
+        w.commit().unwrap();
+    }
+    checked(&t);
+    for (name, node) in &files {
+        assert_eq!(held.lookup(dir, name).unwrap(), Some(*node), "{name}");
+    }
+    assert!(held.writer().is_none());
 }
