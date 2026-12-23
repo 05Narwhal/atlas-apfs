@@ -57,7 +57,8 @@ const APFS_WRITE: &[Cell] = &[
         .proof("release:APFS")
         .note("every prefix of the write log"),
     Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
-    Cell::new(F::RepairInWrite, L::NotSupported).note("contract in Y5 A1, engine work later"),
+    Cell::new(F::RepairInWrite, L::NotSupported)
+        .note("only what the native checker fixes without asking may be repaired, and apfsck only reports (Apple's fsck_apfs needs a Mac)"),
 ];
 
 /// What this crate reads and writes, per feature, and how each is known.
