@@ -192,6 +192,52 @@ fn refuses_what_design_section_3_says() {
     assert!(refused(&a));
 }
 
+#[test]
+fn a_container_that_was_not_closed_cleanly_is_refused() {
+    let unclean = |t: &Arc<Sparse>| matches!(open(t), Err(Error::ReadOnly { reason }) if reason == REFUSED_UNCLEAN);
+    let t = Sparse::fixture();
+    let damage = |t: &Arc<Sparse>, block: u64| {
+        let mut d = t.block(block);
+        d[200] ^= 0xFF;
+        t.set_block(block, &d);
+    };
+    let reseal = |t: &Arc<Sparse>, blocks: &[u64], at: usize, v: &[u8]| {
+        for &b in blocks {
+            let mut d = t.block(b);
+            d[at..at + v.len()].copy_from_slice(v);
+            object::seal(&mut d);
+            t.set_block(b, &d);
+        }
+    };
+    assert!(!unclean(&t));
+
+    // No superblock in the ring verifies: the reader has block 0 only.
+    let a = t.snapshot();
+    damage(&a, 2);
+    assert!(unclean(&a), "a ring without a checkpoint");
+
+    // Block 0 is newer than everything in the ring.
+    let a = t.snapshot();
+    reseal(&a, &[0], 16, &9u64.to_le_bytes());
+    assert!(unclean(&a), "block 0 ahead of the ring");
+
+    // The newest checkpoint's map does not verify: the reader takes the one
+    // before, and writing from there would drop the newer one.
+    let a = t.snapshot();
+    let mut w = open(&a).unwrap();
+    w.commit(true).unwrap();
+    drop(w);
+    assert!(!unclean(&a));
+    damage(&a, 3);
+    assert_eq!(Container::open(a.clone()).unwrap().xid(), 1);
+    assert!(unclean(&a), "a newer checkpoint that cannot be read");
+
+    // The reaper the superblock names is not in the checkpoint.
+    let a = t.snapshot();
+    reseal(&a, &[0, 2], 168, &0xDEAD_u64.to_le_bytes());
+    assert!(unclean(&a), "a reaper without its object");
+}
+
 /// The outside checker (WSL `apfsck`) on what the writer made. Run with
 /// `cargo test --lib write::tx::tests::real -- --ignored --test-threads=1`.
 mod real {

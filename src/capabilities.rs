@@ -13,12 +13,21 @@ const APFS_READ: &[Cell] = &[
         Cell::new(F::Snapshots, L::GeneratedImages)
             .proof("test:a_snapshot_is_listed_and_reads_back")
             .note("opened as read-only views; files are restored by copying them out or into the volume"),
-        Cell::new(F::Clones, L::Implemented).note("cloned extents"),
-        Cell::new(F::SparseFiles, L::Implemented),
-        Cell::new(F::Compression, L::Implemented).note("decmpfs through atlas-hfsplus"),
-        Cell::new(F::Encryption, L::Implemented).note("software encryption: password or recovery key; Secure Enclave keys are reported unreadable"),
-        Cell::new(F::CaseFolding, L::Implemented).note("case-sensitive and case-insensitive volumes"),
-        Cell::new(F::Xattrs, L::Implemented),
+        Cell::new(F::Clones, L::GeneratedImages)
+            .proof("test:a_clone_shares_the_blocks_and_reads_back")
+            .note("cloned extents"),
+        Cell::new(F::SparseFiles, L::GeneratedImages)
+            .proof("test:truncated_content_is_corrupt_unless_the_file_is_sparse"),
+        Cell::new(F::Compression, L::GeneratedImages)
+            .proof("test:lists_describes_and_reads_a_volume")
+            .note("decmpfs through atlas-hfsplus"),
+        Cell::new(F::Encryption, L::GeneratedImages)
+            .proof("test:an_encrypted_volume_opens_with_its_password_and_reads_like_the_plain_one")
+            .note("software encryption: password or recovery key; Secure Enclave keys are reported unreadable"),
+        Cell::new(F::CaseFolding, L::GeneratedImages)
+            .proof("test:insensitive_volumes_use_hashed_keys_and_fold_names")
+            .note("case-sensitive and case-insensitive volumes"),
+        Cell::new(F::Xattrs, L::GeneratedImages).proof("test:lists_describes_and_reads_a_volume"),
         Cell::new(F::MultiDevice, L::GeneratedImages)
             .proof("test:files_on_the_second_device_read_whichever_order_the_devices_come_in")
             .note("Fusion Drive: SSD and hard drive read as one container (second-tier addresses, the middle tree's newer copies); images built from Apple's reference, no oracle (no Mac); a write-back cache with entries not written back is refused"),

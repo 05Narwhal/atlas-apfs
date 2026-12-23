@@ -114,12 +114,12 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Browse | generated images (`release:APFS`) | - |
 | Read data | generated images (`release:APFS`) | - |
 | Snapshots | generated images (`test:a_snapshot_is_listed_and_reads_back`): opened as read-only views; files are restored by copying them out or into the volume | generated images (`release:APFS`): kept unchanged while the volume is written; snapshots are never created or deleted |
-| Clones | implemented: cloned extents | generated images (`release:APFS`): a copy inside one volume shares its blocks; volumes of one container share none, and a file of more than 4,096 extents is copied byte for byte |
-| Sparse files | implemented | - |
-| Compression | implemented: decmpfs through atlas-hfsplus | - |
-| Encryption | implemented: software encryption: password or recovery key; Secure Enclave keys are reported unreadable | generated images (`release:APFS Encrypted`): judged by our check and libfsapfs; no outside checker can exist |
-| Case folding | implemented: case-sensitive and case-insensitive volumes | - |
-| Extended attributes | implemented | - |
+| Clones | generated images (`test:a_clone_shares_the_blocks_and_reads_back`): cloned extents | generated images (`release:APFS`): a copy inside one volume shares its blocks; volumes of one container share none, and a file of more than 4,096 extents is copied byte for byte |
+| Sparse files | generated images (`test:truncated_content_is_corrupt_unless_the_file_is_sparse`) | - |
+| Compression | generated images (`test:lists_describes_and_reads_a_volume`): decmpfs through atlas-hfsplus | - |
+| Encryption | generated images (`test:an_encrypted_volume_opens_with_its_password_and_reads_like_the_plain_one`): software encryption: password or recovery key; Secure Enclave keys are reported unreadable | generated images (`release:APFS Encrypted`): judged by our check and libfsapfs; no outside checker can exist |
+| Case folding | generated images (`test:insensitive_volumes_use_hashed_keys_and_fold_names`): case-sensitive and case-insensitive volumes | - |
+| Extended attributes | generated images (`test:lists_describes_and_reads_a_volume`) | - |
 | Multi-device | generated images (`test:files_on_the_second_device_read_whichever_order_the_devices_come_in`): Fusion Drive: SSD and hard drive read as one container (second-tier addresses, the middle tree's newer copies); images built from Apple's reference, no oracle (no Mac); a write-back cache with entries not written back is refused | - |
 | Create | - | generated images (`release:APFS`): apfsck silent; Apple's own check has not run |
 | Rename and move | - | generated images (`release:APFS`) |
