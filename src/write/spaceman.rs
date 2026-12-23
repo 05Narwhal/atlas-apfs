@@ -837,16 +837,13 @@ impl SpacemanWriter {
             if cfree < count || count > cblocks {
                 continue;
             }
-            let from = if pass == 0 && self.hint >= first {
-                self.hint - first
-            } else {
-                0
-            };
-            // The last pass is the start chunk again, from its beginning.
-            if pass == n && from == 0 {
+            let cursor = self.hint.saturating_sub(first);
+            // The last pass is the start chunk again, from its beginning: nothing to do
+            // when the first pass searched it whole.
+            if pass == n && cursor == 0 {
                 continue;
             }
-            let mut at = from;
+            let mut at = if pass == 0 { cursor } else { 0 };
             loop {
                 let bm = self.bitmap(blocks, ci)?;
                 let Some((s, len)) = next_zero_run(bm, cblocks, at)? else {

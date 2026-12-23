@@ -210,6 +210,79 @@ impl Op<'_> {
         self.touch_parent(new_parent.0, &mut np, 1)
     }
 
+    /// Renames or moves the one name `name` in `parent`, the other names of the item
+    /// staying as they are.
+    pub(crate) fn rename_name(
+        &mut self,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_name: &str,
+    ) -> Result<()> {
+        let Some((dkey, dval)) = self.lookup_rec(parent.0, name)? else {
+            return Err(Error::NotFound { node: parent.0 });
+        };
+        let id = le_u64(&dval, 0).ok_or_else(|| bad("directory record"))?;
+        let mut ino = self.need_inode(id)?;
+        let names = ino.nchildren();
+        let sibs = if ino.is_dir() {
+            Vec::new()
+        } else {
+            self.siblings(id)?
+        };
+        if ino.is_dir() || names <= 1 && sibs.len() <= 1 {
+            // One name: the node says which is meant.
+            return self.rename(NodeId(id), new_parent, new_name);
+        }
+        if usize::try_from(names).ok() != Some(sibs.len()) {
+            return Err(bad("an item whose names and sibling links disagree"));
+        }
+        if let Some(why) = hash::name_problem(new_name, self.vol.rules) {
+            return Err(Error::InvalidName { reason: why.into() });
+        }
+        if !self.need_inode(new_parent.0)?.is_dir() {
+            return Err(Error::NotADirectory { node: new_parent.0 });
+        }
+        self.check_no_dir_stats(parent.0)?;
+        self.check_no_dir_stats(new_parent.0)?;
+        // Taken by anything but this very record (a change of case finds itself).
+        if self
+            .lookup_rec(new_parent.0, new_name)?
+            .is_some_and(|(k, _)| k != dkey)
+        {
+            return Err(Error::AlreadyExists {
+                name: new_name.to_owned(),
+            });
+        }
+        let sid = drec_sibling(&dval)?.ok_or_else(|| bad("a linked name without a sibling id"))?;
+        let primary = sibs.first().is_some_and(|s| s.id == sid);
+        if !sibs.iter().any(|s| s.id == sid) {
+            return Err(bad("a name without a sibling link"));
+        }
+        let dt = le_u16(&dval, 16).unwrap_or(0) & 0xF;
+        // Changes.
+        self.fs_remove(&dkey)?;
+        let k = hash::drec_key(new_parent.0, new_name, self.vol.rules);
+        self.fs_put(
+            &k,
+            &drec_value_linked(id, self.now, dt, sid),
+            PutMode::Insert,
+        )?;
+        self.fs_put(
+            &sibling_key(id, T_SIBLING_LINK, sid),
+            &sibling_link_value(new_parent.0, new_name),
+            PutMode::Replace,
+        )?;
+        // The inode carries the primary name.
+        if primary {
+            ino.set_u64(I_PARENT, new_parent.0);
+            ino.set_name(new_name);
+        }
+        ino.set_u64(I_CHANGE, self.now);
+        self.put_inode(id, &ino, PutMode::Replace)?;
+        self.moved(parent.0, new_parent.0)
+    }
+
     /// Removes the one name `name` in `parent`; the item goes with its last name.
     pub(crate) fn remove_name(&mut self, parent: NodeId, name: &str) -> Result<()> {
         let Some((dkey, dval)) = self.lookup_rec(parent.0, name)? else {

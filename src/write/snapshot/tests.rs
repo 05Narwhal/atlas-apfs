@@ -9,10 +9,11 @@
 use super::*;
 use crate::write::fs::ROOT_ID;
 use crate::write::fs::tests::{checked, mkdir, pattern, put, read_all, reader_fs};
-use crate::write::mount::{WriteOptions, mount_writable};
+use crate::write::mount::{ApfsWrite, WriteOptions, mount_writable};
 use crate::write::testkit::Sparse;
 use crate::write::tx::ContainerWriter;
-use atlas_fs_core::fs::{FileSystem, NewTimes, NodeId};
+use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, FileSystemWrite, NewTimes, NodeId};
+use std::ops::ControlFlow;
 
 const NOW: u64 = 1_700_000_000_000_000_000;
 
@@ -318,6 +319,120 @@ fn real_variants_of_the_scenario() {
     });
 }
 
+/// Fills the device, so that the next blocks come out of the holes left behind, then
+/// makes and removes small files over many commits.
+fn fill_and_churn(w: &ApfsWrite, write: &dyn FileSystemWrite, dir: NodeId) {
+    let times = NewTimes::default();
+    let mut filled = Vec::new();
+    for size in [4 << 20, 1 << 20, 64 << 10, 4 << 10] {
+        let data = pattern(size, 9);
+        loop {
+            let name = format!("fill{}", filled.len());
+            let Ok(node) =
+                write.create_file(dir, &name, &mut &data[..], size as u64, &times, &mut |_| {
+                    ControlFlow::Continue(())
+                })
+            else {
+                break;
+            };
+            filled.push(node);
+            w.commit().unwrap();
+        }
+    }
+    for node in filled.iter().rev().take(24) {
+        write.remove(*node).unwrap();
+    }
+    w.commit().unwrap();
+    for i in 0..300 {
+        let data = pattern(3_000, 1);
+        let made = write.create_file(
+            dir,
+            &format!("churn{i}"),
+            &mut &data[..],
+            3_000,
+            &times,
+            &mut |_| ControlFlow::Continue(()),
+        );
+        if let Ok(node) = made {
+            w.commit().unwrap();
+            write.remove(node).unwrap();
+        }
+        w.commit().unwrap();
+    }
+}
+
+/// A container with one folder of many files, open for writing. Enough items that the
+/// trees have more than one level.
+fn many_files() -> (Arc<Sparse>, NodeId, Vec<(String, NodeId)>) {
+    let t = Sparse::fixture();
+    let mut setup = ContainerWriter::open(t.clone()).unwrap();
+    let dir = mkdir(&mut setup, NodeId(ROOT_ID), "many").unwrap();
+    let mut files = Vec::new();
+    for i in 0..3000 {
+        let name = format!("file-{i:05}-with-a-long-name-so-the-nodes-fill-up");
+        files.push((name.clone(), mkdir(&mut setup, dir, &name).unwrap()));
+        if i % 500 == 499 {
+            setup.commit(false).unwrap();
+        }
+    }
+    setup.commit(false).unwrap();
+    (t, dir, files)
+}
+
+/// Y5 N5b: a listing of a writable volume read on while the volume is written shows the
+/// folder as it was when the listing was made.
+#[test]
+fn a_live_listing_survives_later_writes() {
+    let (t, dir, files) = many_files();
+    let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let volume = w.volume(0).unwrap();
+    let fs: &dyn FileSystem = volume.as_ref();
+    let mut listing = fs.read_dir(dir).unwrap();
+    let mut batch = DirBatch::new();
+    assert_eq!(
+        listing.next_batch(&mut batch, 10).unwrap(),
+        DirProgress::More
+    );
+    fill_and_churn(&w, fs.writer().unwrap(), dir);
+    checked(&t);
+    while listing.next_batch(&mut batch, 100).unwrap() == DirProgress::More {}
+    let seen: std::collections::HashMap<_, _> =
+        batch.iter().map(|e| (e.name.to_owned(), e.node)).collect();
+    assert_eq!(batch.len(), files.len());
+    for (name, node) in &files {
+        assert_eq!(seen.get(name), Some(node), "{name}");
+    }
+}
+
+/// Y5 N5b: a scan of a writable volume whose visitor writes to it still reports every
+/// entry that was there all along, once each.
+#[test]
+fn a_live_scan_survives_writes_from_its_visitor() {
+    let (t, dir, files) = many_files();
+    let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let volume = w.volume(0).unwrap();
+    let fs: &dyn FileSystem = volume.as_ref();
+    let mut seen = std::collections::HashMap::new();
+    let mut churned = false;
+    let summary = fs
+        .scan(&mut |e| {
+            if e.name.starts_with("file-") {
+                assert!(seen.insert(e.name.to_owned(), e.node).is_none());
+            }
+            if !churned {
+                churned = true;
+                fill_and_churn(&w, fs.writer().unwrap(), dir);
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    checked(&t);
+    assert_eq!(summary.skipped, 0);
+    for (name, node) in &files {
+        assert_eq!(seen.get(name), Some(node), "{name}");
+    }
+}
+
 /// Y5 N3: a snapshot opened through a writer reads the same after the volume is written on.
 /// The volume's object map is copied on write under it, and the blocks its old nodes were in
 /// come back with other content; a view held on the old map then finds garbage there.
@@ -345,45 +460,8 @@ fn an_open_snapshot_survives_later_writes() {
     let volume = w.volume(0).unwrap();
     let fs: &dyn FileSystem = volume.as_ref();
     let write = fs.writer().unwrap();
-    let times = NewTimes::default();
     let held = fs.open_snapshot(xid).unwrap();
-    // Fill the device, so that the next blocks come out of the holes left behind.
-    let mut filled = Vec::new();
-    for size in [4 << 20, 1 << 20, 64 << 10, 4 << 10] {
-        let data = pattern(size, 9);
-        loop {
-            let name = format!("fill{}", filled.len());
-            let Ok(node) =
-                write.create_file(dir, &name, &mut &data[..], size as u64, &times, &mut |_| {
-                    std::ops::ControlFlow::Continue(())
-                })
-            else {
-                break;
-            };
-            filled.push(node);
-            w.commit().unwrap();
-        }
-    }
-    for node in filled.iter().rev().take(24) {
-        write.remove(*node).unwrap();
-    }
-    w.commit().unwrap();
-    for i in 0..300 {
-        let data = pattern(3_000, 1);
-        let made = write.create_file(
-            dir,
-            &format!("churn{i}"),
-            &mut &data[..],
-            3_000,
-            &times,
-            &mut |_| std::ops::ControlFlow::Continue(()),
-        );
-        if let Ok(node) = made {
-            w.commit().unwrap();
-            write.remove(node).unwrap();
-        }
-        w.commit().unwrap();
-    }
+    fill_and_churn(&w, write, dir);
     checked(&t);
     for (name, node) in &files {
         assert_eq!(held.lookup(dir, name).unwrap(), Some(*node), "{name}");

@@ -11,7 +11,7 @@
 //! a file just written) and then asks a reader mounted on the newest
 //! checkpoint, which is mounted again whenever the checkpoint moves.
 
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,12 +19,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::fs::Op;
 use super::recs::{I_ACCESS, I_BSD, I_CHANGE, I_CREATE, I_MOD};
 use super::tx::{ContainerWriter, read_only};
+use crate::Volume;
 use crate::crypt::VolumeCipher;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
-    AllocationMap, Allowed, DirStream, Extent, FileAttributes, FileSystem, FileSystemWrite,
-    LinkKind, Metadata, NewFile, NewTimes, NodeId, NodeKind, Owner, ScanEntry, ScanSummary,
-    SetTimes, SnapshotInfo, Stream, VolumeIdentity, VolumeInfo, VolumeState, WriteSupport,
+    AllocationMap, Allowed, DirBatch, DirProgress, DirStream, Extent, FileAttributes, FileSystem,
+    FileSystemWrite, LinkKind, Metadata, NewFile, NewTimes, NodeId, NodeKind, Owner, ScanEntry,
+    ScanSummary, SetTimes, SnapshotInfo, Stream, VolumeIdentity, VolumeInfo, WriteSupport,
     XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
@@ -48,7 +49,7 @@ impl Shared {
 
 struct View {
     xid: u64,
-    fs: Arc<dyn FileSystem>,
+    fs: Arc<Volume>,
 }
 
 /// One volume of a writable container.
@@ -79,7 +80,7 @@ fn mount_view(
     target: &Arc<dyn BlockTarget>,
     index: usize,
     cipher: Option<&Arc<VolumeCipher>>,
-) -> Result<Arc<dyn FileSystem>> {
+) -> Result<Arc<Volume>> {
     let source: Arc<dyn BlockSource> = target.clone();
     if let Some(cipher) = cipher {
         return Ok(Arc::new(crate::open_unlocked(
@@ -88,12 +89,9 @@ fn mount_view(
             Arc::clone(cipher),
         )?));
     }
-    match crate::mount_slot(source, index)?.state {
-        VolumeState::Ready(fs) => Ok(fs),
-        VolumeState::Failed(e) => Err(e),
-        VolumeState::Locked(_) => Err(read_only("This volume is locked: unlock it first")),
-        _ => Err(Error::unsupported("this volume cannot be read")),
-    }
+    crate::open_plain(source, index)?
+        .map(Arc::new)
+        .ok_or_else(|| read_only("This volume is locked: unlock it first"))
 }
 
 impl VolumeWrite {
@@ -132,29 +130,36 @@ impl VolumeWrite {
     }
 
     /// The reader on the newest checkpoint, after committing what the open
-    /// transaction holds.
+    /// transaction holds, and the writer still held: while the guard lives nothing
+    /// commits, so no block under the reader is freed and used again.
     ///
     /// A snapshot holds nothing of the open transaction and commits nothing, but it is read
     /// through the volume's object map, which is copied on write: it too is mounted again after
     /// a commit, or the blocks of the map it was opened on would come back with other content.
-    fn reader(&self) -> Result<Arc<dyn FileSystem>> {
-        let xid = {
-            let mut w = self.shared.lock();
-            if self.snapshot.is_none() && w.is_dirty() {
-                w.commit(false)?;
-            }
-            w.xid()
-        };
+    fn pinned(&self) -> Result<(MutexGuard<'_, ContainerWriter>, Arc<Volume>)> {
+        let mut w = self.shared.lock();
+        if self.snapshot.is_none() && w.is_dirty() {
+            w.commit(false)?;
+        }
+        let xid = w.xid();
         let mut v = self.view.lock().unwrap_or_else(PoisonError::into_inner);
         if v.xid != xid {
             let fs = mount_view(&self.shared.target, self.index, self.cipher.as_ref())?;
             v.fs = match self.snapshot {
-                Some(id) => fs.open_snapshot(id)?,
+                Some(id) => Arc::new(fs.snapshot_volume(id)?),
                 None => fs,
             };
             v.xid = xid;
         }
-        Ok(Arc::clone(&v.fs))
+        let fs = Arc::clone(&v.fs);
+        drop(v);
+        Ok((w, fs))
+    }
+
+    /// `f` on the newest reader with the writer held ([`Self::pinned`]).
+    fn read<R>(&self, f: impl FnOnce(&Volume) -> Result<R>) -> Result<R> {
+        let (_held, fs) = self.pinned()?;
+        f(&fs)
     }
 
     /// Runs `f` on this volume inside the open transaction.
@@ -177,38 +182,55 @@ impl FileSystem for VolumeWrite {
         NodeId(super::fs::ROOT_ID)
     }
     fn metadata(&self, node: NodeId) -> Result<Metadata> {
-        self.reader()?.metadata(node)
+        self.read(|fs| fs.metadata(node))
     }
     fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<NodeId>> {
-        self.reader()?.lookup(dir, name)
+        self.read(|fs| fs.lookup(dir, name))
     }
+    /// The folder as it is now, read whole: a listing held across commits would
+    /// otherwise walk tree nodes that have been freed and written over.
     fn read_dir(&self, dir: NodeId) -> Result<Box<dyn DirStream>> {
-        self.reader()?.read_dir(dir)
+        let (_held, fs) = self.pinned()?;
+        let mut stream = fs.read_dir(dir)?;
+        let mut all = DirBatch::new();
+        let failed = loop {
+            match stream.next_batch(&mut all, LIST_STEP) {
+                Ok(DirProgress::More) => {}
+                Ok(DirProgress::Done) => break None,
+                Err(e) => break Some(e),
+            }
+        };
+        Ok(Box::new(Listed { all, at: 0, failed }))
     }
     fn extents(&self, node: NodeId, stream: Stream) -> Result<Vec<Extent>> {
-        self.reader()?.extents(node, stream)
+        self.read(|fs| fs.extents(node, stream))
     }
     fn allocation_map(&self, buckets: usize) -> Result<AllocationMap> {
-        self.reader()?.allocation_map(buckets)
+        self.read(|fs| fs.allocation_map(buckets))
     }
     fn open(&self, node: NodeId, stream: Stream) -> Result<Arc<dyn BlockSource>> {
-        self.reader()?.open(node, stream)
+        self.read(|fs| fs.open(node, stream))
     }
     fn xattrs(&self, node: NodeId) -> Result<Vec<XattrInfo>> {
-        self.reader()?.xattrs(node)
+        self.read(|fs| fs.xattrs(node))
     }
     fn read_xattr(&self, node: NodeId, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
-        self.reader()?.read_xattr(node, name, max)
+        self.read(|fs| fs.read_xattr(node, name, max))
     }
     fn security(&self, node: NodeId) -> Result<Option<Arc<[u8]>>> {
-        self.reader()?.security(node)
+        self.read(|fs| fs.security(node))
+    }
+    fn holes(&self, node: NodeId) -> Result<Vec<Range<u64>>> {
+        self.read(|fs| fs.holes(node))
     }
     fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
-        self.reader()?.snapshots()
+        self.read(|fs| fs.snapshots())
     }
     fn open_snapshot(&self, id: u64) -> Result<Arc<dyn FileSystem>> {
-        let fs = self.reader()?.open_snapshot(id)?;
-        let xid = self.view.lock().unwrap_or_else(PoisonError::into_inner).xid;
+        let (held, live) = self.pinned()?;
+        let fs = Arc::new(live.snapshot_volume(id)?);
+        let xid = held.xid();
+        drop(held);
         Ok(Arc::new(Self {
             shared: Arc::clone(&self.shared),
             index: self.index,
@@ -219,8 +241,31 @@ impl FileSystem for VolumeWrite {
             snapshot: Some(id),
         }))
     }
+    /// The volume is read in steps with the writer held, and each step is reported with it
+    /// let go, so that writes go on (and the visitor may make them). An entry made or
+    /// removed while the scan runs may or may not be in it; one that stays is, once.
     fn scan(&self, visit: &mut dyn FnMut(ScanEntry<'_>) -> ControlFlow<()>) -> Result<ScanSummary> {
-        self.reader()?.scan(visit)
+        let mut summary = ScanSummary::default();
+        let mut step = Step::default();
+        let mut first = 0u64;
+        loop {
+            step.clear();
+            let part = {
+                let (_held, fs) = self.pinned()?;
+                fs.scan_from(first, &mut |e| step.push(&e))?
+            };
+            summary.skipped = summary.skipped.saturating_add(part.skipped);
+            for entry in step.entries() {
+                first = entry.node.0.saturating_add(1);
+                summary.entries = summary.entries.saturating_add(1);
+                if visit(entry).is_break() {
+                    return Ok(summary);
+                }
+            }
+            if !step.full() {
+                return Ok(summary);
+            }
+        }
     }
     fn identity(&self) -> Option<VolumeIdentity> {
         self.view
@@ -231,6 +276,89 @@ impl FileSystem for VolumeWrite {
     }
     fn writer(&self) -> Option<&dyn FileSystemWrite> {
         (!self.read_only).then_some(self as &dyn FileSystemWrite)
+    }
+}
+
+/// Entries a listing or scan reads in one step with the writer held.
+const LIST_STEP: usize = 4096;
+/// Entries of a scan read before they are reported.
+const SCAN_STEP: usize = 1024;
+
+/// A folder's entries, read when the listing was made.
+struct Listed {
+    all: DirBatch,
+    at: usize,
+    /// What ended the read early; reported after the entries read before it.
+    failed: Option<Error>,
+}
+
+impl DirStream for Listed {
+    fn next_batch(&mut self, out: &mut DirBatch, max: usize) -> Result<DirProgress> {
+        if max == 0 {
+            return Ok(DirProgress::More);
+        }
+        for entry in self.all.iter().skip(self.at).take(max) {
+            out.push(entry);
+        }
+        self.at = self.at.saturating_add(max).min(self.all.len());
+        if self.at < self.all.len() {
+            return Ok(DirProgress::More);
+        }
+        match self.failed.take() {
+            Some(e) => Err(e),
+            None => Ok(DirProgress::Done),
+        }
+    }
+}
+
+/// Entries of one step of a scan, held so that they can be reported with the writer free.
+#[derive(Default)]
+struct Step {
+    names: String,
+    /// Each entry, its name as the range of `names` it ends at.
+    entries: Vec<(usize, ScanEntry<'static>)>,
+}
+
+impl Step {
+    fn clear(&mut self) {
+        self.names.clear();
+        self.entries.clear();
+    }
+
+    fn full(&self) -> bool {
+        self.entries.len() >= SCAN_STEP
+    }
+
+    fn push(&mut self, e: &ScanEntry<'_>) -> ControlFlow<()> {
+        self.names.push_str(e.name);
+        self.entries.push((
+            self.names.len(),
+            ScanEntry {
+                node: e.node,
+                parent: e.parent,
+                name: "",
+                kind: e.kind,
+                size: e.size,
+                resource_size: e.resource_size,
+                modified: e.modified,
+                flags: e.flags,
+                finder_type: e.finder_type,
+            },
+        ));
+        if self.full() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = ScanEntry<'_>> {
+        let mut from = 0;
+        self.entries.iter().map(move |(end, e)| {
+            let name = self.names.get(from..*end).unwrap_or_default();
+            from = *end;
+            ScanEntry { name, ..*e }
+        })
     }
 }
 
@@ -255,7 +383,7 @@ impl FileSystemWrite for VolumeWrite {
         if let Err(e) = self.live() {
             return WriteSupport::none(e.to_string());
         }
-        let kind = match self.reader().and_then(|r| r.metadata(node)) {
+        let kind = match self.read(|fs| fs.metadata(node)) {
             Ok(m) => m.kind,
             Err(e) => return WriteSupport::none(e.to_string()),
         };
@@ -323,8 +451,11 @@ impl FileSystemWrite for VolumeWrite {
         progress: &mut dyn FnMut(u64) -> ControlFlow<()>,
     ) -> Result<NodeId> {
         // `compress` is ignored (design §2); holes are kept as holes (§6.6).
+        let owner = spec.unix.map(|u| (u.uid, u.gid, (u.mode & 0o7777) as u16));
         let node = if spec.holes.is_empty() {
-            self.create_file(parent, name, data, spec.len, &spec.times, progress)?
+            self.run(|op| {
+                op.create_file(parent, name, data, spec.len, &spec.times, owner, progress)
+            })?
         } else {
             self.run(|op| {
                 op.create_file_holes(
@@ -334,7 +465,7 @@ impl FileSystemWrite for VolumeWrite {
                     spec.len,
                     &spec.holes,
                     &spec.times,
-                    None,
+                    owner,
                     progress,
                 )
             })?
@@ -392,6 +523,16 @@ impl FileSystemWrite for VolumeWrite {
 
     fn remove_name(&self, parent: NodeId, name: &str) -> Result<()> {
         self.run(|op| op.remove_name(parent, name))
+    }
+
+    fn rename_name(
+        &self,
+        parent: NodeId,
+        name: &str,
+        new_parent: NodeId,
+        new_name: &str,
+    ) -> Result<()> {
+        self.run(|op| op.rename_name(parent, name, new_parent, new_name))
     }
 
     fn clone_file(&self, node: NodeId, new_parent: NodeId, name: &str) -> Result<NodeId> {

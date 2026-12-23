@@ -6,8 +6,7 @@
 //! An APFS volume (design §3.6, §5): its superblock, the feature policy, and
 //! the `FileSystem` implementation over its file-system tree.
 
-use std::cmp::Ordering;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 use super::btree::{Cursor, Encryption, Layout, Tree, TreeSpec};
@@ -1164,7 +1163,35 @@ impl FileSystem for Volume {
     }
 
     fn scan(&self, visit: &mut dyn FnMut(ScanEntry<'_>) -> ControlFlow<()>) -> Result<ScanSummary> {
-        scan(&self.core, visit)
+        scan(&self.core, 0, visit)
+    }
+
+    /// Sparse extents and the gaps between extents; a compressed file has none.
+    fn holes(&self, node: NodeId) -> Result<Vec<Range<u64>>> {
+        let f = self.core.facts(node.0)?;
+        if f.kind() != NodeKind::File || f.compressed() {
+            return Ok(Vec::new());
+        }
+        let size = f.size().unwrap_or(0);
+        let mut out: Vec<Range<u64>> = Vec::new();
+        let mut hole = |start: u64, end: u64| {
+            let end = end.min(size);
+            match out.last_mut() {
+                _ if start >= end => {}
+                Some(last) if last.end >= start => last.end = last.end.max(end),
+                _ => out.push(start..end),
+            }
+        };
+        let mut at = 0u64;
+        for run in self.core.runs(f.inode.private_id)? {
+            hole(at, run.logical);
+            at = run.logical.saturating_add(run.len);
+            if run.paddr == 0 {
+                hole(run.logical, at);
+            }
+        }
+        hole(at, size);
+        Ok(out)
     }
 
     fn snapshots(&self) -> Result<Vec<SnapshotInfo>> {
@@ -1174,9 +1201,29 @@ impl FileSystem for Volume {
             .collect())
     }
 
+    fn open_snapshot(&self, id: u64) -> Result<Arc<dyn FileSystem>> {
+        Ok(Arc::new(self.snapshot_volume(id)?))
+    }
+
+    fn identity(&self) -> Option<VolumeIdentity> {
+        Some(self.identity)
+    }
+}
+
+impl Volume {
+    /// [`FileSystem::scan`] from the inode `first` on: ids rise through the pass, so a
+    /// caller that stopped at one can go on after it.
+    pub(crate) fn scan_from(
+        &self,
+        first: u64,
+        visit: &mut dyn FnMut(ScanEntry<'_>) -> ControlFlow<()>,
+    ) -> Result<ScanSummary> {
+        scan(&self.core, first, visit)
+    }
+
     /// The volume at snapshot `id` (its xid): the superblock stored with the
     /// snapshot, read through this volume's object map at that transaction.
-    fn open_snapshot(&self, id: u64) -> Result<Arc<dyn FileSystem>> {
+    pub(crate) fn snapshot_volume(&self, id: u64) -> Result<Self> {
         let container = &self.core.container;
         let record = snapshot::find(container, &self.core.sb, id)?;
         let sb = snapshot::superblock(container, &record)?;
@@ -1184,18 +1231,14 @@ impl FileSystem for Volume {
             return Err(Error::unsupported("a snapshot that holds no data"));
         }
         let name = format!("{} \u{2014} {}", self.info.name, record.name);
-        Ok(Arc::new(Self::open_at(
+        Self::open_at(
             Arc::clone(container),
             sb,
             record.xid,
             Some(Arc::clone(&self.core.omap)),
             name,
             self.core.cipher.clone(),
-        )?))
-    }
-
-    fn identity(&self) -> Option<VolumeIdentity> {
-        Some(self.identity)
+        )
     }
 }
 
@@ -1204,12 +1247,13 @@ impl FileSystem for Volume {
 /// been seen. A damaged node ends the pass; it is counted, not an error.
 fn scan(
     core: &Core,
+    first: u64,
     visit: &mut dyn FnMut(ScanEntry<'_>) -> ControlFlow<()>,
 ) -> Result<ScanSummary> {
     let mut summary = ScanSummary::default();
     let mut cursor = core
         .fs_tree
-        .seek(Arc::clone(&core.blocks), &mut |_| Ok(Ordering::Greater))?;
+        .seek(Arc::clone(&core.blocks), &mut first_of(first, 0))?;
     let mut pending: Option<Facts> = None;
 
     let mut emit = |facts: Facts, summary: &mut ScanSummary| -> ControlFlow<()> {

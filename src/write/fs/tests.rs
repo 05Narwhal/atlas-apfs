@@ -828,6 +828,7 @@ mod crash_cuts {
             linking_a_second_name,
             linking_a_third_name,
             removing_the_primary_name_of_two,
+            renaming_one_name_of_two,
             removing_the_last_name,
             creating_a_symbolic_link,
             writing_a_small_attribute,
@@ -1177,6 +1178,16 @@ mod crash_cuts {
             w.operate(1026, NOW, |op| op.remove_name(NodeId(ROOT_ID), "a"))
                 .unwrap();
             let _ = ids;
+        });
+    }
+
+    #[test]
+    fn renaming_one_name_of_two() {
+        cuts(linked_state, |w, ids| {
+            w.operate(1026, NOW, |op| {
+                op.rename_name(NodeId(ROOT_ID), "a", ids[0], "a-moved")
+            })
+            .unwrap();
         });
     }
 

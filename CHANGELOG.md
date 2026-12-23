@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A listing or scan of a writable volume held across later writes read blocks that had been freed and used again (errors, or entries silently missing). A listing is now read whole when it is made, a scan in steps it resumes, and every other read holds the writer while it walks the tree (Y5 N5b).
+- `rename_name`: one name of a file with several names is renamed or moved; the others stay (Y5 N5b).
+- The allocator's next fit wraps round to the free runs before its cursor instead of going straight to the largest runs (Y5 N5b).
+- `FileSystem::holes` for sparse files, and `create_file_with` keeps the owner and mode given (it dropped them) (Y5 N5b).
 - Fusion Drives: `mount_fusion` and `mount_fusion_with` read an APFS container over its two devices, an SSD and a hard drive in either order, read only. Second-tier block addresses, the middle tree's newer copies (dirty and tenant entries) and a refusal of a write-back cache with entries not written back (`FusionOptions::allow_unflushed_cache` to read anyway). Built and tested on images made from Apple's reference; no oracle, no Mac (Y5 W1).
 - Opening one device of a Fusion container now says the other device is missing.
 - A snapshot opened through a writable volume is mounted again after each commit: the volume's object map is copied on write, so a view held on the old one read blocks that had since been reused (errors, or wrong data) once the volume was written on (Y5 N3).

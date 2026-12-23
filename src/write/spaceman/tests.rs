@@ -275,6 +275,28 @@ fn allocation_is_contiguous_next_fit_and_stays_in_the_chunk() {
 }
 
 #[test]
+fn next_fit_wraps_to_the_holes_before_the_cursor() {
+    let (img, raw) = build(16384, 6, false);
+    let b = img.blocks();
+    let mut sm = load(&img, &raw).unwrap();
+    let all = sm.alloc(&b, sm.free_count(), 8).unwrap();
+    assert_eq!(all.len(), 1);
+    // Two holes that hold 10 blocks, the larger one further on, and nothing free after
+    // the cursor: the search goes round to the first of them.
+    sm.mark(&b, 1000, 10, false).unwrap();
+    sm.mark(&b, 3000, 30, false).unwrap();
+    sm.hint = 8000;
+    let got = sm.alloc(&b, 10, 8).unwrap();
+    assert_eq!(
+        got,
+        vec![Extent {
+            paddr: 1000,
+            count: 10
+        }]
+    );
+}
+
+#[test]
 fn fragmented_allocation_takes_largest_runs_and_honours_the_cap() {
     let (img, raw) = build(16384, 6, false);
     let b = img.blocks();

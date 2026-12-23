@@ -536,6 +536,86 @@ mod public {
         ));
     }
 
+    /// Renames single names of a file with three, and checks what each step leaves.
+    fn rename_the_names(t: &Arc<Sparse>, judge: &dyn Fn(&str)) {
+        let w = crate::write::fs::tests::mount_unlocked(t);
+        let v = w.volume(0).unwrap();
+        let wr = v.writer().unwrap();
+        let none = NewTimes::default();
+        let root = v.root();
+        let f = wr
+            .create_file(root, "f", &mut &b"hello"[..], 5, &none, &mut go())
+            .unwrap();
+        let d = wr.create_dir(root, "d", &none).unwrap();
+        wr.link(f, d, "g").unwrap();
+        wr.link(f, root, "h").unwrap();
+        clean(&w);
+        // Onto another name of the same file, a missing name, a taken name.
+        assert!(matches!(
+            wr.rename_name(root, "h", root, "f"),
+            Err(Error::AlreadyExists { .. })
+        ));
+        assert!(matches!(
+            wr.rename_name(root, "h", root, "d"),
+            Err(Error::AlreadyExists { .. })
+        ));
+        assert!(matches!(
+            wr.rename_name(root, "nothing", root, "x"),
+            Err(Error::NotFound { .. })
+        ));
+        // A later name moves; the primary one is renamed, then moved.
+        wr.rename_name(root, "h", d, "h2").unwrap();
+        clean(&w);
+        judge("moved-later");
+        // Only the case changes, on a later name and on the primary one.
+        wr.rename_name(d, "g", d, "G").unwrap();
+        clean(&w);
+        judge("case-later");
+        wr.rename_name(root, "f", root, "F").unwrap();
+        clean(&w);
+        judge("case-primary");
+        wr.rename_name(d, "G", d, "g").unwrap();
+        wr.rename_name(root, "F", root, "first").unwrap();
+        clean(&w);
+        judge("primary");
+        wr.rename_name(root, "first", d, "moved").unwrap();
+        clean(&w);
+        judge("primary-moved");
+        assert_eq!(v.lookup(root, "f").unwrap(), None);
+        assert_eq!(v.lookup(root, "h").unwrap(), None);
+        for n in ["g", "h2", "moved"] {
+            assert_eq!(v.lookup(d, n).unwrap(), Some(f), "{n}");
+        }
+        assert_eq!(bytes(&*v, f), b"hello");
+        wr.remove_name(d, "g").unwrap();
+        clean(&w);
+        // The node follows as before for an item with one name.
+        wr.remove_name(d, "h2").unwrap();
+        wr.rename_name(d, "moved", root, "last").unwrap();
+        clean(&w);
+        assert_eq!(v.lookup(root, "last").unwrap(), Some(f));
+        // Three names again for the outside checker.
+        wr.link(f, d, "g").unwrap();
+        wr.rename_name(root, "last", d, "l2").unwrap();
+        clean(&w);
+        judge("linked-again");
+    }
+
+    #[test]
+    fn one_name_of_several_is_renamed_alone() {
+        rename_the_names(&crate::write::fs::tests::fixture(), &|_| {});
+    }
+
+    #[test]
+    #[ignore = "needs apfsck in WSL"]
+    fn apfsck_accepts_renamed_hard_link_names() {
+        let t = crate::write::fs::tests::fixture();
+        rename_the_names(&t, &|tag| {
+            let out = t.apfsck_in_wsl(&format!("n5b-hl-{tag}.img"));
+            assert_eq!(out, "", "{tag}");
+        });
+    }
+
     #[test]
     fn the_blocks_of_a_linked_file_go_with_its_last_name_only() {
         let t = crate::write::fs::tests::fixture();

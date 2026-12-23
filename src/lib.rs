@@ -173,12 +173,20 @@ pub fn mount_fusion_with(
 /// Opens the container and only the volume in slot `index` (the writer's
 /// reader asks for one volume after every checkpoint; opening all of them
 /// each time costs a Mac container with six volumes six times as much).
-pub(crate) fn mount_slot(source: Arc<dyn BlockSource>, index: usize) -> Result<ContainerVolume> {
+/// `None` for an encrypted volume.
+pub(crate) fn open_plain(source: Arc<dyn BlockSource>, index: usize) -> Result<Option<Volume>> {
     let container = Container::open(source)?;
-    match container.superblock.fs_oids.get(index) {
-        Some(&oid) => Ok(open_slot(&container, index, oid)),
-        None => Err(Error::unsupported("there is no such volume")),
+    let &oid = container
+        .superblock
+        .fs_oids
+        .get(index)
+        .ok_or_else(|| Error::unsupported("there is no such volume"))?;
+    let sb = read_superblock(&container, oid)?;
+    if sb.encrypted() {
+        return Ok(None);
     }
+    let xid = container.xid();
+    Volume::open(Arc::clone(&container), sb, xid).map(Some)
 }
 
 /// The volume in slot `index` of the container in `source`, opened with the
@@ -359,7 +367,7 @@ pub mod fuzzing {
         let times = NewTimes::default();
         let mut ids: Vec<NodeId> = vec![vol.root()];
         for step in script.as_chunks::<3>().0.iter().take(MAX_STEPS) {
-            let (op, a, b) = (step[0] % 9, usize::from(step[1]), step[2]);
+            let (op, a, b) = (step[0] % 11, usize::from(step[1]), step[2]);
             let pick = |i: usize| ids.get(i % ids.len()).copied().unwrap_or(NodeId(2));
             let bytes = vec![b; usize::from(b) * 37 % 9000];
             let len = bytes.len() as u64;
@@ -411,6 +419,26 @@ pub mod fuzzing {
                         len,
                         &mut |_| ControlFlow::Continue(()),
                     );
+                }
+                8 => {
+                    // A second name, and one of the names renamed.
+                    let (p, q) = (pick(a), pick(usize::from(b)));
+                    let name = format!("l{b}");
+                    let _ = wr.link(p, q, &name);
+                    let old = if a % 2 == 0 { name } else { format!("f{b}") };
+                    let _ = wr.rename_name(q, &old, pick(a / 2), &format!("n{}", b % 7));
+                }
+                9 => {
+                    let _ = vol.scan(&mut |_| ControlFlow::Continue(()));
+                    if let Ok(mut s) = vol.read_dir(pick(a)) {
+                        let mut batch = atlas_fs_core::fs::DirBatch::new();
+                        while matches!(
+                            s.next_batch(&mut batch, 64),
+                            Ok(atlas_fs_core::fs::DirProgress::More)
+                        ) {
+                            batch.clear();
+                        }
+                    }
                 }
                 _ => {
                     // Commits in between, and a copy that is cancelled.

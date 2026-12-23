@@ -40,7 +40,9 @@ const APFS_WRITE: &[Cell] = &[
     Cell::new(F::Rename, L::GeneratedImages).proof("release:APFS"),
     Cell::new(F::Remove, L::GeneratedImages).proof("release:APFS"),
     Cell::new(F::Overwrite, L::GeneratedImages).proof("release:APFS"),
-    Cell::new(F::HardLinks, L::GeneratedImages).proof("release:APFS"),
+    Cell::new(F::HardLinks, L::GeneratedImages)
+        .proof("release:APFS")
+        .note("one name of several is renamed or removed; the others stay"),
     Cell::new(F::Clones, L::GeneratedImages)
         .proof("release:APFS")
         .note("a copy inside one volume shares its blocks; volumes of one container share none, and a file of more than 4,096 extents is copied byte for byte"),

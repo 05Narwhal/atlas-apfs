@@ -653,8 +653,7 @@ impl Op<'_> {
         if ino.nchildren() > 1 && !ino.is_dir() {
             return Err(Error::unsupported("renaming an item with several names"));
         }
-        let mut np = self.need_inode(new_parent.0)?;
-        if !np.is_dir() {
+        if !self.need_inode(new_parent.0)?.is_dir() {
             return Err(Error::NotADirectory { node: new_parent.0 });
         }
         let old_parent = ino.parent();
@@ -720,15 +719,21 @@ impl Op<'_> {
         ino.set_name(new_name);
         ino.set_u64(I_CHANGE, self.now);
         self.put_inode(id, &ino, PutMode::Replace)?;
-        if old_parent == new_parent.0 {
+        self.moved(old_parent, new_parent.0)
+    }
+
+    /// Stamps the folders of a name that went from `from` to `to` (or was renamed in place).
+    pub(crate) fn moved(&mut self, from: u64, to: u64) -> Result<()> {
+        if from == to {
+            let mut np = self.need_inode(to)?;
             np.set_u64(I_MOD, self.now);
             np.set_u64(I_CHANGE, self.now);
-            self.put_inode(new_parent.0, &np, PutMode::Replace)?;
+            self.put_inode(to, &np, PutMode::Replace)?;
         } else {
-            let mut op = self.need_inode(old_parent)?;
-            self.touch_parent(old_parent, &mut op, -1)?;
-            let mut np = self.need_inode(new_parent.0)?;
-            self.touch_parent(new_parent.0, &mut np, 1)?;
+            let mut op = self.need_inode(from)?;
+            self.touch_parent(from, &mut op, -1)?;
+            let mut np = self.need_inode(to)?;
+            self.touch_parent(to, &mut np, 1)?;
         }
         Ok(())
     }
