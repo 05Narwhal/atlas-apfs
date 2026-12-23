@@ -26,6 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::freequeue::{self, EphObject};
+use super::held::Holds;
 use crate::bytes::{le_u16, le_u32, le_u64};
 use crate::container::Blocks;
 use crate::object::{self, OBJ_PHYSICAL, TYPE_SPACEMAN, TYPE_SPACEMAN_CAB, TYPE_SPACEMAN_CIB};
@@ -193,6 +194,8 @@ pub(crate) struct SpacemanWriter {
     hint: u64,
     tx_alloc: Vec<Extent>,
     tx_ip: BTreeSet<u64>,
+    /// Streams being read: told of every block handed out.
+    pub holds: Holds,
 }
 
 // Bitmap helpers over the shared `atlas_fs_core::alloc::Bitmap`: bit `i` is
@@ -618,6 +621,7 @@ impl SpacemanWriter {
             xid: hdr.xid,
             hint: 0,
             tx_alloc: Vec::new(),
+            holds: Holds::default(),
             tx_ip: BTreeSet::new(),
         })
     }
@@ -903,6 +907,8 @@ impl SpacemanWriter {
 
     fn take(&mut self, blocks: &Blocks, paddr: u64, count: u64) -> Result<()> {
         self.mark(blocks, paddr, count, true)?;
+        // Before anything can be written there.
+        self.holds.taken(paddr, count);
         self.tx_alloc.push(Extent { paddr, count });
         self.hint = paddr + count;
         Ok(())

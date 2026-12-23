@@ -17,6 +17,7 @@ pub(crate) mod fold_table;
 pub(crate) mod freequeue;
 pub(crate) mod fs;
 pub(crate) mod hash;
+pub(crate) mod held;
 pub(crate) mod links;
 #[cfg(test)]
 pub(crate) mod macqueue;

@@ -35,6 +35,7 @@ use super::checkpoint::{self, Checkpoint, Header, MapEntry, NewObject, Rings};
 use super::fs::{
     Op, SB_ALLOC_COUNT, SB_BLOCKS_ALLOCED, SB_BLOCKS_FREED, SB_EXTREF_OID, SB_OMAP_OID, VolState,
 };
+use super::held::HeldBlocks;
 use super::omap::OmapWriter;
 use super::spaceman::{BlockWrite, SpaceError, SpacemanWriter};
 use crate::bytes::{le_u32, le_u64};
@@ -247,6 +248,11 @@ impl ContainerWriter {
         &self.sm
     }
 
+    /// Tells `held` of every block handed out from now on.
+    pub(crate) fn hold(&mut self, held: &Arc<HeldBlocks>) {
+        self.sm.holds.add(held);
+    }
+
     /// Opens the container in `target` for writing: the reader's mount, then
     /// the container-level refusals of design §3, all before anything is written.
     pub(crate) fn open(target: Arc<dyn BlockTarget>) -> Result<Self> {
@@ -444,6 +450,7 @@ impl ContainerWriter {
     pub(crate) fn abort(&mut self) -> Result<()> {
         let mut fresh = Self::open(Arc::clone(&self.target))?;
         fresh.keys = std::mem::take(&mut self.keys);
+        fresh.sm.holds = std::mem::take(&mut self.sm.holds);
         *self = fresh;
         Ok(())
     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A listing of a writable volume is read a batch at a time again, resuming by name after a commit, instead of whole before the first batch: a folder of 100,000 entries shows its first 1,024 in about 14 ms instead of 0.5 s (Y5 N5d).
+- A stream of a writable volume held while its file was removed or overwritten could read blocks already used again, giving another file's bytes without an error. It now reads the old content while its blocks are untouched and fails once one is handed out again, or once the writer is closed (Y5 N5d).
 - A listing or scan of a writable volume held across later writes read blocks that had been freed and used again (errors, or entries silently missing). A listing is now read whole when it is made, a scan in steps it resumes, and every other read holds the writer while it walks the tree (Y5 N5b).
 - `rename_name`: one name of a file with several names is renamed or moved; the others stay (Y5 N5b).
 - The allocator's next fit wraps round to the free runs before its cursor instead of going straight to the largest runs (Y5 N5b).

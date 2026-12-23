@@ -40,6 +40,74 @@ fn list_count(fs: &dyn FileSystem, dir: atlas_fs_core::fs::NodeId) -> usize {
     }
 }
 
+/// First batch of 1,024 and the whole listing of `dir`, in milliseconds.
+fn list_times(fs: &dyn FileSystem, dir: atlas_fs_core::fs::NodeId) -> (f64, f64, usize) {
+    let t = Instant::now();
+    let mut stream = fs.read_dir(dir).expect("lists");
+    let mut batch = DirBatch::new();
+    let mut progress = stream.next_batch(&mut batch, 1024).expect("batch");
+    let first = ms(t);
+    let mut n = batch.len();
+    while progress == DirProgress::More {
+        batch.clear();
+        progress = stream.next_batch(&mut batch, 1024).expect("batch");
+        n += batch.len();
+    }
+    (first, ms(t), n)
+}
+
+/// Y5 N5d: a folder of 100,000 entries, listed through the read-only and the writable mount
+/// (the image is filled on the first run).
+#[test]
+#[ignore = "timings; needs ATLAS_APFS_BIG_IMG"]
+fn time_a_big_listing() {
+    const ENTRIES: usize = 100_000;
+    let path = std::env::var("ATLAS_APFS_BIG_IMG").expect("ATLAS_APFS_BIG_IMG");
+    let target = Arc::new(FileTarget::open(std::path::Path::new(&path)).expect("opens"));
+    let w = mount_writable(target.clone(), WriteOptions::default()).expect("mounts");
+    let v = w.volume(0).expect("volume");
+    if v.lookup(v.root(), "many").expect("lookup").is_none() {
+        let wr = v.writer().expect("writer");
+        let times = NewTimes::default();
+        let many = wr.create_dir(v.root(), "many", &times).expect("folder");
+        wr.batch(&mut |w2| {
+            for i in 0..ENTRIES {
+                w2.create_file(
+                    many,
+                    &format!("file number {i:06}.txt"),
+                    &mut std::io::empty(),
+                    0,
+                    &times,
+                    &mut |_| ControlFlow::Continue(()),
+                )?;
+            }
+            Ok(())
+        })
+        .expect("batch");
+    }
+    w.close().expect("closes");
+    for round in 0..3 {
+        let source: Arc<dyn BlockSource> = target.clone();
+        let reader = crate::open_plain(source, 0)
+            .expect("reads")
+            .expect("a volume");
+        let dir = reader.lookup(reader.root(), "many").expect("lookup");
+        let read = list_times(&reader, dir.expect("many"));
+        let w = mount_writable(target.clone(), WriteOptions::default()).expect("mounts");
+        let v = w.volume(0).expect("volume");
+        let dir = v.lookup(v.root(), "many").expect("lookup").expect("many");
+        let written = list_times(&*v, dir);
+        let again = list_times(&*v, dir);
+        assert_eq!((read.2, written.2, again.2), (ENTRIES, ENTRIES, ENTRIES));
+        println!(
+            "TIMING round {round}: read-only first {:.1} ms, all {:.1} ms; writable first \
+             {:.1} ms, all {:.1} ms; again first {:.1} ms, all {:.1} ms",
+            read.0, read.1, written.0, written.1, again.0, again.1
+        );
+        w.close().expect("closes");
+    }
+}
+
 #[test]
 #[ignore = "timings; needs ATLAS_APFS_TIME_IMGS"]
 fn time_open_copy_and_check() {

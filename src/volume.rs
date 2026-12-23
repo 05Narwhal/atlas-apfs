@@ -6,6 +6,7 @@
 //! An APFS volume (design §3.6, §5): its superblock, the feature policy, and
 //! the `FileSystem` implementation over its file-system tree.
 
+use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use super::records::{
     finder_info, first_of, key_header, name_text, xattr_data, xattr_name,
 };
 use super::snapshot;
+use super::write::recs::fs_cmp;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
     AllocationMap, DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem,
@@ -889,12 +891,15 @@ impl BlockSource for ExtentSource {
 
 /// A folder listing: one cursor walks the directory records, a second
 /// visits each child's inode (decision 5: children are usually neighbours).
-struct ApfsDir {
+pub(crate) struct ApfsDir {
     core: Arc<Core>,
     dir: u64,
     entries: Cursor,
     inodes: Option<Cursor>,
     done: bool,
+    /// The key of the last entry of a batch that had more behind it: where a
+    /// listing of a volume that has since been written resumes.
+    last: Vec<u8>,
 }
 
 impl ApfsDir {
@@ -945,8 +950,19 @@ impl ApfsDir {
             };
             out.push(entry);
             added = added.saturating_add(1);
+            if added == max {
+                self.last.clear();
+                self.last.extend_from_slice(key);
+            }
         }
         Ok(DirProgress::More)
+    }
+}
+
+impl ApfsDir {
+    /// See the field `last`.
+    pub(crate) fn resume_key(&self) -> &[u8] {
+        &self.last
     }
 }
 
@@ -973,6 +989,64 @@ fn folded(name: &str, case_insensitive: bool) -> Vec<u16> {
         decompose(name, &mut out);
     }
     out
+}
+
+impl Volume {
+    /// A listing of `dir` from the first entry whose key sorts after `after`
+    /// (from the start when `after` is empty).
+    pub(crate) fn dir_after(&self, dir: u64, after: &[u8]) -> Result<ApfsDir> {
+        self.core.require_folder(dir)?;
+        let entries = if after.is_empty() {
+            self.core.cursor(dir, T_DIR_REC)?
+        } else {
+            let hashed = self.core.hashed;
+            self.core
+                .fs_tree
+                .seek(Arc::clone(&self.core.blocks), &mut |key| {
+                    Ok(match fs_cmp(key, after, hashed) {
+                        Ordering::Greater => Ordering::Greater,
+                        _ => Ordering::Less,
+                    })
+                })?
+        };
+        Ok(ApfsDir {
+            entries,
+            core: Arc::clone(&self.core),
+            dir,
+            inodes: None,
+            done: false,
+            last: after.to_vec(),
+        })
+    }
+
+    /// The blocks [`FileSystem::open`] reads `stream` of `node` from, as `(first, count)`;
+    /// none when its content is held in memory.
+    pub(crate) fn stream_blocks(&self, node: NodeId, stream: Stream) -> Result<Vec<(u64, u64)>> {
+        let f = self.core.facts(node.0)?;
+        let resource = || match &f.resource {
+            Some(XValue::Stream { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let id = match stream {
+            _ if f.kind() == NodeKind::Directory => None,
+            Stream::Data if f.kind() == NodeKind::Symlink => None,
+            Stream::Data if f.compressed() => resource(),
+            Stream::Data => Some(f.inode.private_id),
+            Stream::Resource if !f.compressed() => resource(),
+            Stream::Resource => None,
+        };
+        let Some(id) = id else {
+            return Ok(Vec::new());
+        };
+        let bs = u64::from(self.core.blocks.block_size).max(1);
+        Ok(self
+            .core
+            .runs(id)?
+            .iter()
+            .filter(|r| !r.zeros)
+            .map(|r| (r.paddr, r.len.div_ceil(bs)))
+            .collect())
+    }
 }
 
 impl FileSystem for Volume {
@@ -1039,14 +1113,7 @@ impl FileSystem for Volume {
     }
 
     fn read_dir(&self, dir: NodeId) -> Result<Box<dyn DirStream>> {
-        self.core.require_folder(dir.0)?;
-        Ok(Box::new(ApfsDir {
-            entries: self.core.cursor(dir.0, T_DIR_REC)?,
-            core: Arc::clone(&self.core),
-            dir: dir.0,
-            inodes: None,
-            done: false,
-        }))
+        Ok(Box::new(self.dir_after(dir.0, &[])?))
     }
 
     fn extents(&self, node: NodeId, stream: Stream) -> Result<Vec<Extent>> {

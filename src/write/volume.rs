@@ -17,10 +17,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::fs::Op;
+use super::held::{HeldBlocks, HeldSource};
 use super::recs::{I_ACCESS, I_BSD, I_CHANGE, I_CREATE, I_MOD};
 use super::tx::{ContainerWriter, read_only};
 use crate::Volume;
 use crate::crypt::VolumeCipher;
+use crate::volume::ApfsDir;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, DirBatch, DirProgress, DirStream, Extent, FileAttributes, FileSystem,
@@ -187,20 +189,25 @@ impl FileSystem for VolumeWrite {
     fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<NodeId>> {
         self.read(|fs| fs.lookup(dir, name))
     }
-    /// The folder as it is now, read whole: a listing held across commits would
-    /// otherwise walk tree nodes that have been freed and written over.
+    /// The folder, read a batch at a time with the writer held ([`Listing`]).
     fn read_dir(&self, dir: NodeId) -> Result<Box<dyn DirStream>> {
-        let (_held, fs) = self.pinned()?;
-        let mut stream = fs.read_dir(dir)?;
-        let mut all = DirBatch::new();
-        let failed = loop {
-            match stream.next_batch(&mut all, LIST_STEP) {
-                Ok(DirProgress::More) => {}
-                Ok(DirProgress::Done) => break None,
-                Err(e) => break Some(e),
-            }
-        };
-        Ok(Box::new(Listed { all, at: 0, failed }))
+        let (held, fs) = self.pinned()?;
+        let stream = fs.dir_after(dir.0, &[])?;
+        let xid = held.xid();
+        drop(held);
+        Ok(Box::new(Listing {
+            volume: Self {
+                shared: Arc::clone(&self.shared),
+                index: self.index,
+                oid: self.oid,
+                view: Mutex::new(View { xid, fs }),
+                read_only: self.read_only,
+                cipher: self.cipher.clone(),
+                snapshot: self.snapshot,
+            },
+            dir,
+            at: Some((xid, stream)),
+        }))
     }
     fn extents(&self, node: NodeId, stream: Stream) -> Result<Vec<Extent>> {
         self.read(|fs| fs.extents(node, stream))
@@ -208,8 +215,28 @@ impl FileSystem for VolumeWrite {
     fn allocation_map(&self, buckets: usize) -> Result<AllocationMap> {
         self.read(|fs| fs.allocation_map(buckets))
     }
+    /// The stream reads on while the volume is written, and fails once one of its blocks is
+    /// used again ([`super::held`]).
     fn open(&self, node: NodeId, stream: Stream) -> Result<Arc<dyn BlockSource>> {
-        self.read(|fs| fs.open(node, stream))
+        let (mut w, fs) = self.pinned()?;
+        let inner = fs.open(node, stream)?;
+        // Nothing frees the blocks of a snapshot. A read-only view is guarded too: the same
+        // writer may be writing its volume through another one.
+        if self.snapshot.is_some() {
+            return Ok(inner);
+        }
+        let blocks = fs.stream_blocks(node, stream)?;
+        if blocks.is_empty() {
+            // Held in memory.
+            return Ok(inner);
+        }
+        let held = Arc::new(HeldBlocks::new(blocks));
+        w.hold(&held);
+        Ok(Arc::new(HeldSource {
+            inner,
+            held,
+            shared: Arc::clone(&self.shared),
+        }))
     }
     fn xattrs(&self, node: NodeId) -> Result<Vec<XattrInfo>> {
         self.read(|fs| fs.xattrs(node))
@@ -279,35 +306,40 @@ impl FileSystem for VolumeWrite {
     }
 }
 
-/// Entries a listing or scan reads in one step with the writer held.
+/// Entries a listing reads in one step with the writer held.
 const LIST_STEP: usize = 4096;
 /// Entries of a scan read before they are reported.
 const SCAN_STEP: usize = 1024;
 
-/// A folder's entries, read when the listing was made.
-struct Listed {
-    all: DirBatch,
-    at: usize,
-    /// What ended the read early; reported after the entries read before it.
-    failed: Option<Error>,
+/// A folder being listed. Each batch is read with the writer held; after a commit the next one
+/// resumes at the last key listed, on the new trees, since the old ones may have been written
+/// over. An entry made, removed or renamed while the listing runs may or may not be in it, and
+/// one that stays is, once.
+struct Listing {
+    volume: VolumeWrite,
+    dir: NodeId,
+    /// The reader's listing and the checkpoint it walks.
+    at: Option<(u64, ApfsDir)>,
 }
 
-impl DirStream for Listed {
+impl DirStream for Listing {
     fn next_batch(&mut self, out: &mut DirBatch, max: usize) -> Result<DirProgress> {
-        if max == 0 {
-            return Ok(DirProgress::More);
+        // A closed writer's checkpoint stands still, but another writer may be at work.
+        self.volume.live()?;
+        let (held, fs) = self.volume.pinned()?;
+        let xid = held.xid();
+        let Some((walked, stream)) = &mut self.at else {
+            return Ok(DirProgress::Done);
+        };
+        if *walked != xid {
+            *stream = fs.dir_after(self.dir.0, stream.resume_key())?;
+            *walked = xid;
         }
-        for entry in self.all.iter().skip(self.at).take(max) {
-            out.push(entry);
+        let progress = stream.next_batch(out, max.min(LIST_STEP));
+        if !matches!(progress, Ok(DirProgress::More)) {
+            self.at = None;
         }
-        self.at = self.at.saturating_add(max).min(self.all.len());
-        if self.at < self.all.len() {
-            return Ok(DirProgress::More);
-        }
-        match self.failed.take() {
-            Some(e) => Err(e),
-            None => Ok(DirProgress::Done),
-        }
+        progress
     }
 }
 

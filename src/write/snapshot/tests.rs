@@ -12,7 +12,9 @@ use crate::write::fs::tests::{checked, mkdir, pattern, put, read_all, reader_fs}
 use crate::write::mount::{ApfsWrite, WriteOptions, mount_writable};
 use crate::write::testkit::Sparse;
 use crate::write::tx::ContainerWriter;
-use atlas_fs_core::fs::{DirBatch, DirProgress, FileSystem, FileSystemWrite, NewTimes, NodeId};
+use atlas_fs_core::fs::{
+    DirBatch, DirProgress, FileSystem, FileSystemWrite, NewTimes, NodeId, Stream,
+};
 use std::ops::ControlFlow;
 
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -396,12 +398,51 @@ fn a_live_listing_survives_later_writes() {
     fill_and_churn(&w, fs.writer().unwrap(), dir);
     checked(&t);
     while listing.next_batch(&mut batch, 100).unwrap() == DirProgress::More {}
-    let seen: std::collections::HashMap<_, _> =
-        batch.iter().map(|e| (e.name.to_owned(), e.node)).collect();
-    assert_eq!(batch.len(), files.len());
+    let mut seen = std::collections::HashMap::new();
+    for e in batch.iter().filter(|e| e.name.starts_with("file-")) {
+        assert!(
+            seen.insert(e.name.to_owned(), e.node).is_none(),
+            "{}",
+            e.name
+        );
+    }
     for (name, node) in &files {
         assert_eq!(seen.get(name), Some(node), "{name}");
     }
+}
+
+/// Y5 N5d: a listing goes on after the entry it stopped at is removed, and ends with its writer.
+#[test]
+fn a_live_listing_resumes_past_a_removed_entry() {
+    let (t, dir, files) = many_files();
+    let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let volume = w.volume(0).unwrap();
+    let fs: &dyn FileSystem = volume.as_ref();
+    let mut listing = fs.read_dir(dir).unwrap();
+    let mut batch = DirBatch::new();
+    for _ in 0..3 {
+        assert_eq!(
+            listing.next_batch(&mut batch, 500).unwrap(),
+            DirProgress::More
+        );
+        // The entry to resume from goes, and so does its place in the old tree.
+        let last = batch.iter().last().unwrap().node;
+        fs.writer().unwrap().remove(last).unwrap();
+        w.commit().unwrap();
+    }
+    while listing.next_batch(&mut batch, 500).unwrap() == DirProgress::More {}
+    checked(&t);
+    let mut seen = std::collections::HashSet::new();
+    for e in batch.iter() {
+        assert!(seen.insert(e.name.to_owned()), "{}", e.name);
+    }
+    assert_eq!(seen.len(), files.len());
+
+    let mut listing = fs.read_dir(dir).unwrap();
+    batch.clear();
+    listing.next_batch(&mut batch, 10).unwrap();
+    w.close().unwrap();
+    assert!(listing.next_batch(&mut batch, 10).is_err());
 }
 
 /// Y5 N5b: a scan of a writable volume whose visitor writes to it still reports every
@@ -431,6 +472,105 @@ fn a_live_scan_survives_writes_from_its_visitor() {
     for (name, node) in &files {
         assert_eq!(seen.get(name), Some(node), "{name}");
     }
+}
+
+/// Y5 N5d: a stream held while its file is removed or overwritten never gives other content:
+/// its own bytes while its blocks are untouched, an error once one of them is handed out again.
+#[test]
+fn a_held_stream_never_reads_reused_blocks() {
+    let content = pattern(150_000, 3);
+    for overwrite in [false, true] {
+        let t = Sparse::fixture();
+        let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+        let volume = w.volume(0).unwrap();
+        let fs: &dyn FileSystem = volume.as_ref();
+        let write = fs.writer().unwrap();
+        let dir = write
+            .create_dir(NodeId(ROOT_ID), "d", &NewTimes::default())
+            .unwrap();
+        let file = write
+            .create_file(
+                dir,
+                "f",
+                &mut &content[..],
+                content.len() as u64,
+                &NewTimes::default(),
+                &mut |_| ControlFlow::Continue(()),
+            )
+            .unwrap();
+        let held = fs.open(file, Stream::Data).unwrap();
+        if overwrite {
+            let other = pattern(150_000, 8);
+            write
+                .overwrite(
+                    file,
+                    &mut &other[..],
+                    other.len() as u64,
+                    &NewTimes::default(),
+                    &mut |_| ControlFlow::Continue(()),
+                )
+                .unwrap();
+        } else {
+            write.remove(file).unwrap();
+        }
+        w.commit().unwrap();
+        // Nothing has taken its blocks yet: the old content is still there.
+        let mut buf = vec![0u8; content.len()];
+        held.read_at(0, &mut buf).unwrap();
+        assert!(buf == content, "the content as it was opened");
+        fill_and_churn(&w, write, dir);
+        checked(&t);
+        for bulk in [false, true] {
+            let read = if bulk {
+                held.read_bulk(0, &mut buf)
+            } else {
+                held.read_at(0, &mut buf)
+            };
+            let error = read.expect_err("its blocks have other content now");
+            assert!(error.to_string().contains("changed"), "{error}");
+        }
+    }
+}
+
+/// Y5 N5d: a read-only view of a volume (the app's, beside the writing one) is guarded too.
+#[test]
+fn a_stream_of_a_read_view_never_reads_reused_blocks() {
+    let t = Sparse::fixture();
+    let content = pattern(150_000, 3);
+    let mut setup = ContainerWriter::open(t.clone()).unwrap();
+    let dir = mkdir(&mut setup, NodeId(ROOT_ID), "d").unwrap();
+    let file = put(&mut setup, dir, "f", &content).unwrap();
+    setup.commit(false).unwrap();
+    drop(setup);
+    let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let view = w.read_volume(0).unwrap();
+    let held = view.open(file, Stream::Data).unwrap();
+    let volume = w.volume(0).unwrap();
+    let write = volume.writer().unwrap();
+    write.remove(file).unwrap();
+    w.commit().unwrap();
+    fill_and_churn(&w, write, dir);
+    let mut buf = vec![0u8; content.len()];
+    assert!(held.read_at(0, &mut buf).is_err());
+}
+
+/// Y5 N5d: a stream outlives its writer only as an error: the next writer knows nothing of it.
+#[test]
+fn a_held_stream_ends_with_its_writer() {
+    let t = Sparse::fixture();
+    let content = pattern(20_000, 4);
+    let mut setup = ContainerWriter::open(t.clone()).unwrap();
+    let file = put(&mut setup, NodeId(ROOT_ID), "f", &content).unwrap();
+    setup.commit(false).unwrap();
+    drop(setup);
+    let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+    let volume = w.volume(0).unwrap();
+    let held = volume.open(file, Stream::Data).unwrap();
+    let mut buf = vec![0u8; content.len()];
+    held.read_at(0, &mut buf).unwrap();
+    assert!(buf == content);
+    w.close().unwrap();
+    assert!(held.read_at(0, &mut buf).is_err());
 }
 
 /// Y5 N3: a snapshot opened through a writer reads the same after the volume is written on.

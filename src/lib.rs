@@ -320,7 +320,7 @@ pub mod fuzzing {
     #[cfg(feature = "test-util")]
     pub fn write_sequence(data: &[u8]) {
         use super::write::testkit::Sparse;
-        use atlas_fs_core::fs::{FileAttributes, FileSystem, NewTimes, NodeId};
+        use atlas_fs_core::fs::{FileAttributes, FileSystem, NewTimes, NodeId, Stream};
         use atlas_fs_core::io::block::BlockSource;
         use std::ops::ControlFlow;
 
@@ -366,6 +366,20 @@ pub mod fuzzing {
         };
         let times = NewTimes::default();
         let mut ids: Vec<NodeId> = vec![vol.root()];
+        // Streams kept open while the volume is written, each with what it was opened on:
+        // it reads that or fails. A patched container may be anything.
+        let mut held: Vec<(std::sync::Arc<dyn BlockSource>, Vec<u8>)> = Vec::new();
+        let whole = patches.is_empty();
+        let read_held = |held: &[(std::sync::Arc<dyn BlockSource>, Vec<u8>)]| {
+            for (source, content) in held {
+                let mut got = vec![0u8; content.len()];
+                let read = source.read_at(0, &mut got);
+                assert!(
+                    !whole || read.is_err() || got == *content,
+                    "a held stream changed"
+                );
+            }
+        };
         for step in script.as_chunks::<3>().0.iter().take(MAX_STEPS) {
             let (op, a, b) = (step[0] % 11, usize::from(step[1]), step[2]);
             let pick = |i: usize| ids.get(i % ids.len()).copied().unwrap_or(NodeId(2));
@@ -382,6 +396,12 @@ pub mod fuzzing {
                         &mut |_| ControlFlow::Continue(()),
                     ) {
                         ids.push(id);
+                        if held.len() < 8
+                            && let Ok(source) = vol.open(id, Stream::Data)
+                            && source.len() == len
+                        {
+                            held.push((source, bytes.clone()));
+                        }
                     }
                 }
                 1 => {
@@ -429,6 +449,7 @@ pub mod fuzzing {
                     let _ = wr.rename_name(q, &old, pick(a / 2), &format!("n{}", b % 7));
                 }
                 9 => {
+                    read_held(&held);
                     let _ = vol.scan(&mut |_| ControlFlow::Continue(()));
                     if let Ok(mut s) = vol.read_dir(pick(a)) {
                         let mut batch = atlas_fs_core::fs::DirBatch::new();
@@ -457,6 +478,7 @@ pub mod fuzzing {
                 }
             }
         }
+        read_held(&held);
         let _ = w.close();
         let snapshot = target.snapshot();
         if encrypted {
