@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/atlas-apfs.svg)](https://crates.io/crates/atlas-apfs) [![docs](https://img.shields.io/badge/docs-disk--atlas.julianloy.com-blue)](https://disk-atlas.julianloy.com/docs) [![CI](https://github.com/05Narwhal/atlas-apfs/actions/workflows/ci.yml/badge.svg)](https://github.com/05Narwhal/atlas-apfs/actions/workflows/ci.yml) ![License](https://img.shields.io/crates/l/atlas-apfs.svg)
 
-**A read-only APFS reader: containers, volumes, snapshots and sealed system volumes.**
+**An APFS reader and writer: containers, volumes, snapshots and sealed system volumes.**
 
 APFS is the filesystem of modern Macs, iPhones and iPads. `atlas-apfs` mounts an APFS container from any `BlockSource` and returns each volume in it. A ready volume implements `atlas_fs_core::fs::FileSystem`, so it is used like every other `atlas-*` reader.
 
@@ -49,8 +49,8 @@ Builds on `atlas-hfsplus` for decmpfs decompression.
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
-- **Read-only.** Nothing in this crate writes to a disk or image.
-- **Fuzzed.** A `cargo-fuzz` target in `fuzz/` runs the parser on arbitrary bytes.
+- **Writing is explicit.** `mount` never writes; only `mount_writable` does, after its checks. Not written: a container that was not ejected cleanly (or is still deleting something), a Fusion container, sealed, system and Time Machine backup volumes, and features this crate does not know. An encrypted volume is written once unlocked.
+- **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the parsers and the writer on arbitrary bytes.
 
 ## Feature flags
 
@@ -78,7 +78,7 @@ MPL-2.0 (see [LICENSE](LICENSE)). Releases before 26.1.1-a were published under 
 <!-- atlas-family -->
 ## The atlas family
 
-`atlas-apfs` is one of the `atlas-*` crates: read-only, safe-Rust readers for disk formats, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
+`atlas-apfs` is one of the `atlas-*` crates: safe-Rust readers, and for many formats writers, for disks and disk images, built for [Disk Atlas](https://github.com/05Narwhal/DiskAtlas), a fast cross-platform file explorer that reads disks the host OS cannot. They share the traits in [`atlas-fs-core`](https://github.com/05Narwhal/atlas-fs-core).
 
 | Crate | What it reads |
 |---|---|
