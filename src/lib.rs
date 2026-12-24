@@ -73,7 +73,7 @@ use std::sync::Arc;
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{ContainerVolume, VolumeRole, VolumeState};
-use atlas_fs_core::fs::{HealthFlag, VolumeHealth};
+use atlas_fs_core::fs::{HealthFlag, VolumeHealth, WriteVerdict};
 use atlas_fs_core::io::block::BlockSource;
 
 pub(crate) mod btree;
@@ -230,16 +230,27 @@ fn read_superblock(container: &Container, oid: u64) -> Result<ApfsSuperblock> {
 
 /// Every volume of `container`, each with what a write mount would say about it.
 fn open_slots(container: &Arc<Container>, gate: &VolumeHealth) -> Vec<ContainerVolume> {
-    // A reserve held by any volume keeps the whole container read-only.
-    let reserves = container.superblock.fs_oids.iter().any(|&oid| {
-        container
-            .omap
-            .lookup(&container.blocks, oid, container.xid())
-            .ok()
-            .flatten()
-            .and_then(|m| container.blocks.block(m.paddr).ok())
-            .is_some_and(|raw| write::mount::reserves_blocks(&raw))
-    });
+    // A reserve held by any volume keeps the whole container read-only. A volume superblock
+    // that cannot be read may hold one, so nothing is promised then.
+    let reserved: Vec<Option<bool>> = container
+        .superblock
+        .fs_oids
+        .iter()
+        .map(|&oid| {
+            let mapping = container
+                .omap
+                .lookup(&container.blocks, oid, container.xid())
+                .ok()??;
+            let raw = container.blocks.block(mapping.paddr).ok()?;
+            Some(write::mount::reserves_blocks(&raw))
+        })
+        .collect();
+    let reserves = reserved.contains(&Some(true));
+    let gate = if reserved.contains(&None) && gate.write == WriteVerdict::Allowed {
+        &VolumeHealth::unknown()
+    } else {
+        gate
+    };
     container
         .superblock
         .fs_oids

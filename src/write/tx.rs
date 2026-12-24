@@ -384,6 +384,11 @@ impl ContainerWriter {
             .collect()
     }
 
+    /// Whether a failed write left this writer unusable.
+    pub(crate) fn poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     fn check_usable(&self) -> Result<()> {
         if self.poisoned {
             return Err(read_only(

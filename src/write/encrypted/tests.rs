@@ -49,7 +49,13 @@ fn unlocked(t: &Arc<Sparse>) -> Arc<dyn FileSystem> {
     let VolumeState::Locked(locked) = volumes.remove(0).state else {
         panic!("the volume is not locked");
     };
-    locked.unlock(&Secrets::default().password).unwrap()
+    let volume = locked.unlock(&Secrets::default().password).unwrap();
+    // An encrypted volume is writable once unlocked.
+    assert_eq!(
+        volume.health().write,
+        atlas_fs_core::fs::WriteVerdict::Allowed
+    );
+    volume
 }
 
 /// Writes one of everything under the root. Every name, content, attribute

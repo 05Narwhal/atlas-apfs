@@ -13,7 +13,7 @@
 
 use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::fs::Op;
@@ -27,9 +27,9 @@ use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, DirBatch, DirProgress, DirStream, Extent, FileAttributes, FileSystem,
-    FileSystemWrite, LinkKind, Metadata, NewFile, NewTimes, NodeId, NodeKind, Owner, ScanEntry,
-    ScanSummary, SetTimes, SnapshotInfo, Stream, VolumeHealth, VolumeIdentity, VolumeInfo,
-    VolumeUuid, WriteSupport, XattrInfo,
+    FileSystemWrite, HealthFlag, LinkKind, Metadata, NewFile, NewTimes, NodeId, NodeKind, Owner,
+    ScanEntry, ScanSummary, SetTimes, SnapshotInfo, Stream, VolumeHealth, VolumeIdentity,
+    VolumeInfo, VolumeUuid, WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
@@ -315,8 +315,18 @@ impl FileSystem for VolumeWrite {
     fn link_count(&self, node: NodeId) -> Result<Option<u32>> {
         self.read(|fs| fs.link_count(node))
     }
+    /// What the mount said, and after a failed write that this writer no longer writes.
     fn health(&self) -> VolumeHealth {
-        self.health.clone()
+        let poisoned = match self.shared.writer.try_lock() {
+            Ok(writer) => writer.poisoned(),
+            Err(TryLockError::Poisoned(p)) => p.into_inner().poisoned(),
+            Err(TryLockError::WouldBlock) => false,
+        };
+        if poisoned && !self.read_only {
+            VolumeHealth::refused(HealthFlag::ErrorsRecorded)
+        } else {
+            self.health.clone()
+        }
     }
     fn identity(&self) -> Option<VolumeIdentity> {
         self.view

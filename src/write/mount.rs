@@ -508,6 +508,20 @@ mod tests {
     }
 
     #[test]
+    fn health_follows_a_writer_a_failed_write_left_unusable() {
+        use atlas_fs_core::fs::{FileSystem, NewTimes};
+        let t = Sparse::fixture();
+        let w = mount_writable(t.clone(), WriteOptions::default()).unwrap();
+        let v = w.volume(0).unwrap();
+        assert_eq!(v.health().write, WriteVerdict::Allowed);
+        let wr = v.writer().expect("writable");
+        wr.create_dir(v.root(), "d", &NewTimes::default()).unwrap();
+        t.fail_after(2);
+        assert!(w.commit().is_err());
+        assert!(matches!(v.health().write, WriteVerdict::Refused(_)));
+    }
+
+    #[test]
     fn volumes_the_design_refuses_say_why() {
         let t = Sparse::fixture();
         let mut cw = ContainerWriter::open(t).unwrap();
@@ -516,7 +530,11 @@ mod tests {
             let mut r = raw.clone();
             edit(&mut r);
             let sb = ApfsSuperblock::parse(&r, 0, 1).unwrap();
-            volume_refusal(&sb)
+            let refusal = volume_refusal(&sb);
+            // health() of a read mount says the same.
+            let health = volume_health(&VolumeHealth::clean(), &sb, false);
+            assert_eq!(health.write != WriteVerdict::Allowed, refusal.is_some());
+            refusal
         };
         assert_eq!(refusal(&|_| {}), None);
         // Encrypted (`APFS_FS_UNENCRYPTED` clear) is no refusal of its own:
@@ -549,6 +567,14 @@ mod tests {
         .unwrap();
         cw.commit(false).unwrap();
         drop(cw);
+        let read = crate::mount(t.clone()).unwrap();
+        let atlas_fs_core::fs::VolumeState::Ready(fs) = &read[0].state else {
+            panic!("the volume mounts");
+        };
+        assert_eq!(
+            atlas_fs_core::fs::FileSystem::health(&**fs).write,
+            WriteVerdict::Refused(HealthFlag::ReadOnlyFeature)
+        );
         let w = mount_writable(t, WriteOptions::default()).unwrap();
         assert_eq!(w.volumes()[0].refusal.as_deref(), Some(RESERVE_REFUSAL));
         assert!(matches!(
