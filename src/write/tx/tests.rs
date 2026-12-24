@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::write::testkit::{BS, Event, Sparse};
-use atlas_fs_core::fs::VolumeState;
+use atlas_fs_core::fs::{VolumeState, WriteVerdict};
 
 fn open(t: &Arc<Sparse>) -> Result<ContainerWriter> {
     ContainerWriter::open(t.clone())
@@ -154,6 +154,23 @@ fn a_failed_write_poisons_the_writer_and_the_disk_stays_mountable() {
     assert_eq!(reader(&t).unwrap(), 1);
 }
 
+/// health() of a read mount says what the writer's open does.
+fn health_says(t: &Arc<Sparse>, refused: bool) {
+    let Ok(volumes) = crate::mount(t.clone()) else {
+        return;
+    };
+    for volume in volumes {
+        if let VolumeState::Ready(fs) = volume.state {
+            let health = fs.health();
+            assert_eq!(
+                matches!(health.write, WriteVerdict::Refused(_)),
+                refused,
+                "{health:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn refuses_what_design_section_3_says() {
     let t = Sparse::fixture();
@@ -165,7 +182,11 @@ fn refuses_what_design_section_3_says() {
             t.set_block(b, &d);
         }
     };
-    let refused = |t: &Arc<Sparse>| matches!(open(t), Err(Error::ReadOnly { .. }));
+    let refused = |t: &Arc<Sparse>| {
+        let refused = matches!(open(t), Err(Error::ReadOnly { .. }));
+        health_says(t, refused);
+        refused
+    };
     assert!(!refused(&t));
     // Unknown read-only-compatible feature.
     let a = t.snapshot();
@@ -194,7 +215,12 @@ fn refuses_what_design_section_3_says() {
 
 #[test]
 fn a_container_that_was_not_closed_cleanly_is_refused() {
-    let unclean = |t: &Arc<Sparse>| matches!(open(t), Err(Error::ReadOnly { reason }) if reason == REFUSED_UNCLEAN);
+    let unclean = |t: &Arc<Sparse>| {
+        let unclean =
+            matches!(open(t), Err(Error::ReadOnly { reason }) if reason == REFUSED_UNCLEAN);
+        health_says(t, unclean);
+        unclean
+    };
     let t = Sparse::fixture();
     let damage = |t: &Arc<Sparse>, block: u64| {
         let mut d = t.block(block);

@@ -483,6 +483,10 @@ mod public {
         wr.link(f, d, "g").unwrap();
         wr.link(f, root, "h").unwrap();
         clean(&w);
+        assert_eq!(v.link_count(f).unwrap(), Some(3));
+        assert_eq!(v.link_count(d).unwrap(), Some(1));
+        assert!(v.volume_uuid().is_some() && v.capabilities().is_some());
+        assert_eq!(v.health().write, atlas_fs_core::fs::WriteVerdict::Allowed);
         for (p, n) in [(root, "f"), (d, "g"), (root, "h")] {
             assert_eq!(v.lookup(p, n).unwrap(), Some(f), "{n}");
         }

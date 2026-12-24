@@ -26,6 +26,7 @@
     clippy::indexing_slicing
 )]
 
+use atlas_fs_core::fs::{HealthFlag, VolumeHealth};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -53,6 +54,9 @@ pub(crate) const COMMIT_DIRTY_BYTES: u64 = 64 << 20;
 const FREE_QUEUE_SUBTYPE: u32 = 0x9;
 
 const REFUSED_FREE_SPACE: &str = "The free-space map is damaged: run First Aid on a Mac";
+const SHORT_CONTAINER: &str = "The image is shorter than the container";
+const STILL_DELETING: &str =
+    "macOS is still deleting something on this disk. Connect it to a Mac first";
 const REFUSED_UNCLEAN: &str =
     "This disk was not ejected cleanly. Connect it to a Mac, or let Disk Atlas open it read-only";
 
@@ -262,36 +266,7 @@ impl ContainerWriter {
         let bs = blocks.block_size as usize;
         let sb = &container.superblock;
         let uuid = sb.uuid;
-        let rings = {
-            let raw0 = blocks.block(0)?;
-            Rings::of(&raw0, blocks.block_count)?
-        };
-        let scan = rings.scan(&blocks, &uuid)?;
-        // The checkpoint the reader chose must be the newest the ring holds,
-        // and in the ring (not block 0's fallback).
-        let Some(&(_, sb_paddr)) = scan.valid.iter().find(|&&(x, _)| x == container.xid()) else {
-            return Err(read_only(REFUSED_UNCLEAN));
-        };
-        if scan.newest_unverified > container.xid()
-            || scan
-                .valid
-                .first()
-                .is_some_and(|&(x, _)| x > container.xid())
-        {
-            return Err(read_only(REFUSED_UNCLEAN));
-        }
-        let newest = rings.read_checkpoint(&blocks, sb_paddr)?;
-        let raw0 = blocks.block(0)?;
-        if ObjHeader::read(&raw0).is_some_and(|h| h.xid > newest.xid) {
-            return Err(read_only(REFUSED_UNCLEAN));
-        }
-        // The fallback: the next valid checkpoint down whose maps verify.
-        let fallback = scan
-            .valid
-            .iter()
-            .filter(|&&(x, _)| x < newest.xid)
-            .find_map(|&(_, p)| rings.read_checkpoint(&blocks, p).ok());
-        refuse_container(&newest, &blocks, &rings, target.len())?;
+        let (rings, newest, fallback) = container_gate(&container, target.len())?;
         let xid = next_xid(&newest)?;
         let next_oid = le_u64(&newest.sb, checkpoint::SB_NEXT_OID)
             .filter(|&o| o != 0 && o < ID_LIMIT)
@@ -903,6 +878,63 @@ impl ContainerWriter {
     }
 }
 
+/// The container-level refusals that decide whether the container may be written: the mount of
+/// the writer stops here and [`container_health`] reports it. Gives the rings, the checkpoint in
+/// use and the one below it. Reads only.
+pub(crate) fn container_gate(
+    container: &Container,
+    target_len: u64,
+) -> Result<(Rings, Checkpoint, Option<Checkpoint>)> {
+    let blocks = &container.blocks;
+    let rings = {
+        let raw0 = blocks.block(0)?;
+        Rings::of(&raw0, blocks.block_count)?
+    };
+    let scan = rings.scan(blocks, &container.superblock.uuid)?;
+    // The checkpoint the reader chose must be the newest the ring holds,
+    // and in the ring (not block 0's fallback).
+    let Some(&(_, sb_paddr)) = scan.valid.iter().find(|&&(x, _)| x == container.xid()) else {
+        return Err(read_only(REFUSED_UNCLEAN));
+    };
+    if scan.newest_unverified > container.xid()
+        || scan
+            .valid
+            .first()
+            .is_some_and(|&(x, _)| x > container.xid())
+    {
+        return Err(read_only(REFUSED_UNCLEAN));
+    }
+    let newest = rings.read_checkpoint(blocks, sb_paddr)?;
+    let raw0 = blocks.block(0)?;
+    if ObjHeader::read(&raw0).is_some_and(|h| h.xid > newest.xid) {
+        return Err(read_only(REFUSED_UNCLEAN));
+    }
+    // The fallback: the next valid checkpoint down whose maps verify.
+    let fallback = scan
+        .valid
+        .iter()
+        .filter(|&&(x, _)| x < newest.xid)
+        .find_map(|&(_, p)| rings.read_checkpoint(blocks, p).ok());
+    refuse_container(&newest, blocks, &rings, target_len)?;
+    Ok((rings, newest, fallback))
+}
+
+/// What a write mount would say about the container, from [`container_gate`]; a check that
+/// cannot be made leaves the verdict unknown. A damaged space manager or object map is found
+/// only by the write mount.
+pub(crate) fn container_health(container: &Container, len: u64) -> VolumeHealth {
+    match container_gate(container, len) {
+        Ok(_) => VolumeHealth::clean(),
+        Err(Error::ReadOnly { reason }) => VolumeHealth::refused(match &*reason {
+            REFUSED_UNCLEAN => HealthFlag::Dirty,
+            STILL_DELETING => HealthFlag::Unfinished,
+            SHORT_CONTAINER => HealthFlag::ErrorsRecorded,
+            _ => HealthFlag::ReadOnlyFeature,
+        }),
+        Err(_) => VolumeHealth::unknown(),
+    }
+}
+
 /// The container-level refusals of design §3 that need the superblock.
 fn refuse_container(
     newest: &Checkpoint,
@@ -914,7 +946,7 @@ fn refuse_container(
     let bs = u64::from(blocks.block_size);
     let claimed = le_u64(sb, 40).unwrap_or(0);
     if target_len / bs < claimed {
-        return Err(read_only("The image is shorter than the container"));
+        return Err(read_only(SHORT_CONTAINER));
     }
     if le_u64(sb, 56).unwrap_or(1) != 0 {
         return Err(read_only("This APFS container uses a newer feature"));
@@ -933,9 +965,7 @@ fn refuse_container(
         let data = read_ephemeral(blocks, entry)?;
         // nr_rlcount: reap list entries; nr_head/nr_tail: the list.
         if le_u32(&data, 68).unwrap_or(1) != 0 {
-            return Err(read_only(
-                "macOS is still deleting something on this disk. Connect it to a Mac first",
-            ));
+            return Err(read_only(STILL_DELETING));
         }
     }
     Ok(())

@@ -155,6 +155,8 @@ pub(crate) struct Inode {
     pub changed: u64,
     pub accessed: u64,
     pub internal_flags: u64,
+    /// Names that point at the inode (`nlink` of a file, `nchildren` of a folder).
+    pub links: u32,
     pub bsd_flags: u32,
     pub owner: u32,
     pub group: u32,
@@ -176,6 +178,7 @@ impl Inode {
             changed: le_u64(value, 32)?,
             accessed: le_u64(value, 40)?,
             internal_flags: le_u64(value, 48)?,
+            links: le_u32(value, 56)?,
             bsd_flags: le_u32(value, 68)?,
             owner: le_u32(value, 72)?,
             group: le_u32(value, 76)?,

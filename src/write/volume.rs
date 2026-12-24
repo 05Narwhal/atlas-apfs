@@ -23,12 +23,13 @@ use super::tx::{ContainerWriter, read_only};
 use crate::Volume;
 use crate::crypt::VolumeCipher;
 use crate::volume::ApfsDir;
+use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{Error, Result};
 use atlas_fs_core::fs::{
     AllocationMap, Allowed, DirBatch, DirProgress, DirStream, Extent, FileAttributes, FileSystem,
     FileSystemWrite, LinkKind, Metadata, NewFile, NewTimes, NodeId, NodeKind, Owner, ScanEntry,
-    ScanSummary, SetTimes, SnapshotInfo, Stream, VolumeIdentity, VolumeInfo, WriteSupport,
-    XattrInfo,
+    ScanSummary, SetTimes, SnapshotInfo, Stream, VolumeHealth, VolumeIdentity, VolumeInfo,
+    VolumeUuid, WriteSupport, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, BlockTarget};
 
@@ -62,6 +63,8 @@ pub struct VolumeWrite {
     view: Mutex<View>,
     /// A view that only reads (a volume the writer does not write).
     read_only: bool,
+    /// What the write mount said about the volume.
+    health: VolumeHealth,
     /// Set for an unlocked encrypted volume: the view reads through it.
     cipher: Option<Arc<VolumeCipher>>,
     /// Set when the view is one snapshot of the volume. It only reads.
@@ -98,7 +101,7 @@ fn mount_view(
 
 impl VolumeWrite {
     pub(crate) fn open(shared: Arc<Shared>, index: usize, oid: u64) -> Result<Arc<Self>> {
-        Self::open_as(shared, index, oid, false)
+        Self::open_as(shared, index, oid, false, VolumeHealth::clean())
     }
 
     pub(crate) fn open_as(
@@ -106,6 +109,7 @@ impl VolumeWrite {
         index: usize,
         oid: u64,
         read_only: bool,
+        health: VolumeHealth,
     ) -> Result<Arc<Self>> {
         let (xid, fs, cipher) = {
             let w = shared.lock();
@@ -121,6 +125,7 @@ impl VolumeWrite {
             read_only,
             cipher,
             snapshot: None,
+            health,
         }))
     }
 
@@ -204,6 +209,7 @@ impl FileSystem for VolumeWrite {
                 read_only: self.read_only,
                 cipher: self.cipher.clone(),
                 snapshot: self.snapshot,
+                health: self.health.clone(),
             },
             dir,
             at: Some((xid, stream)),
@@ -266,6 +272,8 @@ impl FileSystem for VolumeWrite {
             read_only: true,
             cipher: self.cipher.clone(),
             snapshot: Some(id),
+            // A snapshot is not a volume a write mount takes.
+            health: VolumeHealth::unknown(),
         }))
     }
     /// The volume is read in steps with the writer held, and each step is reported with it
@@ -293,6 +301,22 @@ impl FileSystem for VolumeWrite {
                 return Ok(summary);
             }
         }
+    }
+    fn capabilities(&self) -> Option<&'static Capabilities> {
+        crate::CAPABILITIES.first()
+    }
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        self.view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fs
+            .volume_uuid()
+    }
+    fn link_count(&self, node: NodeId) -> Result<Option<u32>> {
+        self.read(|fs| fs.link_count(node))
+    }
+    fn health(&self) -> VolumeHealth {
+        self.health.clone()
     }
     fn identity(&self) -> Option<VolumeIdentity> {
         self.view

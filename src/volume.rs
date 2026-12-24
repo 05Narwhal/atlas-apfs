@@ -23,11 +23,12 @@ use super::records::{
 };
 use super::snapshot;
 use super::write::recs::fs_cmp;
+use atlas_fs_core::capability::Capabilities;
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{
     AllocationMap, DirBatch, DirEntry, DirProgress, DirStream, EntryFlags, Extent, FileSystem,
     FinderCodes, Metadata, NodeId, NodeKind, Owner, ScanEntry, ScanSummary, SnapshotInfo, Stream,
-    Timestamp, VolumeIdentity, VolumeInfo, XattrInfo,
+    Timestamp, VolumeHealth, VolumeIdentity, VolumeInfo, VolumeUuid, XattrInfo,
 };
 use atlas_fs_core::io::block::{BlockSource, MemSource, check_range};
 use atlas_hfsplus::catalog::entry_flags;
@@ -102,6 +103,8 @@ pub(crate) struct ApfsSuperblock {
     pub root_tree_oid: u64,
     pub snap_meta_tree_oid: u64,
     pub uuid: [u8; 16],
+    /// `apfs_readonly_compatible_features`: the reader ignores them, a writer may not.
+    pub readonly_compatible: u64,
     pub last_modified: u64,
     pub fs_flags: u64,
     pub name: String,
@@ -146,6 +149,7 @@ impl ApfsSuperblock {
             root_tree_oid: le_u64(block, 136).ok_or_else(short)?,
             snap_meta_tree_oid: le_u64(block, 152).ok_or_else(short)?,
             uuid: array(block, 240).ok_or_else(short)?,
+            readonly_compatible: le_u64(block, 48).ok_or_else(short)?,
             last_modified: le_u64(block, 256).ok_or_else(short)?,
             fs_flags: le_u64(block, 264).ok_or_else(short)?,
             name: name_text(bytes(block, 704, 256).ok_or_else(short)?),
@@ -214,6 +218,8 @@ pub struct Volume {
     core: Arc<Core>,
     info: VolumeInfo,
     identity: VolumeIdentity,
+    /// What a write mount would say about the volume; unknown where the mount did not ask.
+    pub(crate) health: VolumeHealth,
 }
 
 // `FileSystem` requires it; this names the failure here if a field breaks it.
@@ -346,6 +352,7 @@ impl Volume {
             core: Arc::new(core),
             info,
             identity,
+            health: VolumeHealth::unknown(),
         })
     }
 }
@@ -1274,6 +1281,28 @@ impl FileSystem for Volume {
 
     fn identity(&self) -> Option<VolumeIdentity> {
         Some(self.identity)
+    }
+
+    fn capabilities(&self) -> Option<&'static Capabilities> {
+        crate::CAPABILITIES.first()
+    }
+
+    fn volume_uuid(&self) -> Option<VolumeUuid> {
+        Some(VolumeUuid::Uuid(self.identity.id))
+    }
+
+    /// The inode's link count; a folder has one name.
+    fn link_count(&self, node: NodeId) -> Result<Option<u32>> {
+        let f = self.core.facts(node.0)?;
+        Ok(Some(if f.kind() == NodeKind::Directory {
+            1
+        } else {
+            f.inode.links.max(1)
+        }))
+    }
+
+    fn health(&self) -> VolumeHealth {
+        self.health.clone()
     }
 }
 

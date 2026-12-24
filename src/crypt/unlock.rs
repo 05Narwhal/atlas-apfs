@@ -5,6 +5,7 @@
 
 //! A locked volume and its unlock: password or personal recovery key.
 
+use atlas_fs_core::fs::VolumeHealth;
 use std::sync::Arc;
 
 use atlas_luks::kdf::{self, Hash};
@@ -73,6 +74,8 @@ pub(crate) struct Locked {
     /// The volume keybag's unlock records, by user UUID.
     keks: Vec<([u8; 16], Kek)>,
     hint: Option<String>,
+    /// What a write mount would say about the volume once it is unlocked.
+    health: VolumeHealth,
 }
 
 /// The locked volume `sb` of `container`, in slot `slot`. Fails when no typed
@@ -82,8 +85,11 @@ pub(crate) fn locked(
     container: &Arc<Container>,
     sb: ApfsSuperblock,
     slot: usize,
+    health: VolumeHealth,
 ) -> Result<Arc<dyn LockedVolume>> {
-    Ok(Arc::new(prepare(container, sb, slot)?))
+    let mut locked = prepare(container, sb, slot)?;
+    locked.health = health;
+    Ok(Arc::new(locked))
 }
 
 /// The cipher that opens the encrypted volume in slot `slot` of the container
@@ -179,6 +185,7 @@ fn prepare(container: &Arc<Container>, sb: ApfsSuperblock, slot: usize) -> Resul
         vek,
         keks,
         hint,
+        health: VolumeHealth::unknown(),
     })
 }
 
@@ -328,7 +335,8 @@ impl LockedVolume for Locked {
     }
 
     fn unlock(&self, password: &str) -> Result<Arc<dyn FileSystem>> {
-        let (_, volume) = self.open(password)?;
+        let (_, mut volume) = self.open(password)?;
+        volume.health = self.health.clone();
         Ok(Arc::new(volume))
     }
 }

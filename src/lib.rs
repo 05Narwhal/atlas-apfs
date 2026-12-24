@@ -73,6 +73,7 @@ use std::sync::Arc;
 
 use atlas_fs_core::error::{CorruptKind, Corruption, Error, Location, Result};
 use atlas_fs_core::fs::{ContainerVolume, VolumeRole, VolumeState};
+use atlas_fs_core::fs::{HealthFlag, VolumeHealth};
 use atlas_fs_core::io::block::BlockSource;
 
 pub(crate) mod btree;
@@ -123,14 +124,12 @@ use volume::ApfsSuperblock;
 /// Fails only when the container itself cannot be opened; a volume that
 /// cannot be read is returned as [`VolumeState::Failed`] beside the others.
 pub fn mount(source: Arc<dyn BlockSource>) -> Result<Vec<ContainerVolume>> {
+    let len = source.len();
     let container = Container::open(source)?;
-    Ok(container
-        .superblock
-        .fs_oids
-        .iter()
-        .enumerate()
-        .map(|(slot, &oid)| open_slot(&container, slot, oid))
-        .collect())
+    Ok(open_slots(
+        &container,
+        &write::tx::container_health(&container, len),
+    ))
 }
 
 /// Says whether `source` (a partition or a whole image) is one half of a Fusion
@@ -161,13 +160,11 @@ pub fn mount_fusion_with(
     options: FusionOptions,
 ) -> Result<Vec<ContainerVolume>> {
     let container = Container::open_fusion(first, second, options)?;
-    Ok(container
-        .superblock
-        .fs_oids
-        .iter()
-        .enumerate()
-        .map(|(slot, &oid)| open_slot(&container, slot, oid))
-        .collect())
+    // A Fusion Drive is not written.
+    Ok(open_slots(
+        &container,
+        &VolumeHealth::refused(HealthFlag::ReadOnlyFeature),
+    ))
 }
 
 /// Opens the container and only the volume in slot `index` (the writer's
@@ -231,21 +228,52 @@ fn read_superblock(container: &Container, oid: u64) -> Result<ApfsSuperblock> {
     ApfsSuperblock::parse(&block, mapping.paddr, header.xid)
 }
 
-fn open_slot(container: &Arc<Container>, slot: usize, oid: u64) -> ContainerVolume {
+/// Every volume of `container`, each with what a write mount would say about it.
+fn open_slots(container: &Arc<Container>, gate: &VolumeHealth) -> Vec<ContainerVolume> {
+    // A reserve held by any volume keeps the whole container read-only.
+    let reserves = container.superblock.fs_oids.iter().any(|&oid| {
+        container
+            .omap
+            .lookup(&container.blocks, oid, container.xid())
+            .ok()
+            .flatten()
+            .and_then(|m| container.blocks.block(m.paddr).ok())
+            .is_some_and(|raw| write::mount::reserves_blocks(&raw))
+    });
+    container
+        .superblock
+        .fs_oids
+        .iter()
+        .enumerate()
+        .map(|(slot, &oid)| open_slot(container, slot, oid, gate, reserves))
+        .collect()
+}
+
+fn open_slot(
+    container: &Arc<Container>,
+    slot: usize,
+    oid: u64,
+    gate: &VolumeHealth,
+    reserves: bool,
+) -> ContainerVolume {
     let sb = match read_superblock(container, oid) {
         Ok(sb) => sb,
         Err(e) => return ContainerVolume::new("", None, VolumeState::Failed(e)),
     };
     let name = sb.name.clone();
     let role = role_of(sb.role);
+    let health = write::mount::volume_health(gate, &sb, reserves);
     let state = if sb.encrypted() {
-        match crypt::locked(container, sb, slot) {
+        match crypt::locked(container, sb, slot, health) {
             Ok(locked) => VolumeState::Locked(locked),
             Err(e) => VolumeState::Failed(e),
         }
     } else {
         match Volume::open(Arc::clone(container), sb, container.xid()) {
-            Ok(volume) => VolumeState::Ready(Arc::new(volume)),
+            Ok(mut volume) => {
+                volume.health = health;
+                VolumeState::Ready(Arc::new(volume))
+            }
             Err(e) => VolumeState::Failed(e),
         }
     };

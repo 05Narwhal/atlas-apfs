@@ -22,6 +22,7 @@ use crate::container::Container;
 use crate::crypt;
 use crate::volume::{ApfsSuperblock, check_features};
 use atlas_fs_core::error::Result;
+use atlas_fs_core::fs::{HealthFlag, VolumeHealth, WriteVerdict};
 use atlas_fs_core::io::block::BlockTarget;
 
 /// Settings of a writable mount. None yet; the type keeps the signature stable.
@@ -62,7 +63,7 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> R
     let mut container = None;
     for (slot, oid) in w.fs_oids().into_iter().enumerate() {
         let raw = w.volume_superblock(oid)?;
-        reserves |= le_u64(&raw, SB_RESERVE).unwrap_or(1) != 0;
+        reserves |= reserves_blocks(&raw);
         let sb = ApfsSuperblock::parse(&raw, 0, w.xid());
         let Ok(sb) = sb else {
             volumes.push(WriteVolume {
@@ -74,7 +75,7 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> R
             continue;
         };
         let name = sb.name.clone();
-        let mut refusal = volume_refusal(&sb, &raw).map(str::to_owned);
+        let mut refusal = volume_refusal(&sb).map(str::to_owned);
         let mut locked = false;
         if refusal.is_none() && sb.encrypted() {
             let container = match &container {
@@ -159,6 +160,28 @@ impl BlockTarget for NoWrite {
     }
 }
 
+/// Whether the volume superblock `raw` reserves blocks for its volume.
+pub(crate) fn reserves_blocks(raw: &[u8]) -> bool {
+    le_u64(raw, SB_RESERVE).unwrap_or(1) != 0
+}
+
+/// What a write mount would say about one volume: the container's verdict first
+/// ([`super::tx::container_health`]), then the volume's own refusals and whether any volume of
+/// the container holds a reserve. An encrypted volume is writable once unlocked.
+pub(crate) fn volume_health(
+    container: &VolumeHealth,
+    sb: &ApfsSuperblock,
+    reserves: bool,
+) -> VolumeHealth {
+    if container.write != WriteVerdict::Allowed {
+        container.clone()
+    } else if volume_refusal(sb).is_some() || reserves {
+        VolumeHealth::refused(HealthFlag::ReadOnlyFeature)
+    } else {
+        VolumeHealth::clean()
+    }
+}
+
 /// `apfs_fs_reserve_block_count` in the volume superblock.
 const SB_RESERVE: usize = 72;
 const RESERVE_REFUSAL: &str = "A volume of this disk reserves space for itself: write it on a Mac";
@@ -166,7 +189,7 @@ const LOCKED_REFUSAL: &str =
     "This volume is encrypted: Disk Atlas needs its password to write to it";
 
 /// Why a volume may not be written, from its superblock (design §3).
-fn volume_refusal(sb: &ApfsSuperblock, raw: &[u8]) -> Option<&'static str> {
+fn volume_refusal(sb: &ApfsSuperblock) -> Option<&'static str> {
     // `apfs_incompatible_features` the writer knows how to keep correct.
     const NOT_WRITTEN: u64 = 0x4 | 0x10 | 0x100;
     if sb.incompatible & 0x20 != 0 {
@@ -186,7 +209,7 @@ fn volume_refusal(sb: &ApfsSuperblock, raw: &[u8]) -> Option<&'static str> {
         return Some("This volume uses a newer feature than Disk Atlas knows");
     }
     // `apfs_readonly_compatible_features`: the reader ignores them, a writer may not.
-    if le_u64(raw, 48).unwrap_or(1) != 0 {
+    if sb.readonly_compatible != 0 {
         return Some("This volume uses a newer feature than Disk Atlas knows");
     }
     None
@@ -278,7 +301,13 @@ impl ApfsWrite {
     /// of an older checkpoint are reused after two commits). Any volume, refused or not.
     pub fn read_volume(&self, index: usize) -> Result<Arc<VolumeWrite>> {
         match self.volumes.get(index) {
-            Some(v) => VolumeWrite::open_as(Arc::clone(&self.shared), index, v.oid, true),
+            Some(v) => {
+                let health = match &v.refusal {
+                    Some(_) if !v.locked => VolumeHealth::refused(HealthFlag::ReadOnlyFeature),
+                    _ => VolumeHealth::clean(),
+                };
+                VolumeWrite::open_as(Arc::clone(&self.shared), index, v.oid, true, health)
+            }
             None => Err(atlas_fs_core::error::Error::unsupported(
                 "there is no such volume",
             )),
@@ -487,7 +516,7 @@ mod tests {
             let mut r = raw.clone();
             edit(&mut r);
             let sb = ApfsSuperblock::parse(&r, 0, 1).unwrap();
-            volume_refusal(&sb, &r)
+            volume_refusal(&sb)
         };
         assert_eq!(refusal(&|_| {}), None);
         // Encrypted (`APFS_FS_UNENCRYPTED` clear) is no refusal of its own:
