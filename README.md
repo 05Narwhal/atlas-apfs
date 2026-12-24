@@ -49,6 +49,7 @@ Builds on `atlas-hfsplus` for decmpfs decompression.
 - **No `unsafe`.** The crate is `#![forbid(unsafe_code)]`.
 - **On-disk bytes are hostile.** Every length, offset and count read from a disk is validated before use. Damage is returned as an error, never a panic, an unchecked index or an unbounded loop.
 - **Lints enforce it.** Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, `expect_used` and `panic` lints are on for the library code.
+- **Writing is experimental.** The write path has never been checked on a Mac (Apple's `fsck_apfs` has not seen a volume this crate wrote). Keep a copy of anything that matters.
 - **Writing is explicit.** `mount` never writes; only `mount_writable` does, after its checks. Not written: a container that was not ejected cleanly (or is still deleting something), a Fusion container, sealed, system and Time Machine backup volumes, and features this crate does not know. An encrypted volume is written once unlocked.
 - **Fuzzed.** `cargo-fuzz` targets in `fuzz/` run the parsers and the writer on arbitrary bytes.
 
@@ -60,7 +61,7 @@ Builds on `atlas-hfsplus` for decmpfs decompression.
 
 ```toml
 [dependencies]
-atlas-apfs = "26.1.1-a"
+atlas-apfs = "26.2.0-a"
 ```
 
 Versions follow `26.MAJOR.MINOR-STAGE`: the year, the major and minor version, and a stage letter (`a` alpha, `b` beta, `s` stable). Cargo treats a stage suffix as a pre-release, so name the version exactly as above.
