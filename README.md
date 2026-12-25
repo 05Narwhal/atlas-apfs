@@ -133,11 +133,11 @@ Made by Julian A. Loy · [julianloy.com](https://julianloy.com) · [Documentatio
 | Hard links | - | generated images (`release:APFS`): one name of several is renamed or removed; the others stay |
 | Check | - | generated images (`release:APFS`) |
 | Crash safety | - | generated images (`release:APFS`): every prefix of the write log |
-| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows |
+| Verify after write | - | implemented (`test:a_copy_that_reads_back_wrong_stops_and_names_the_file`): every file copied in is read back after the commit and compared with the source (done by Disk Atlas, not by this crate); a difference stops the job and names the file; on by default except NTFS on Windows |
 | Repair inside a write | - | not supported: only what the native checker fixes without asking may be repaired, and apfsck only reports (Apple's fsck_apfs needs a Mac) |
 
 Limits and unsupported features:
 
-- One writer serves every volume of a container (mount_apfs_writable); a single volume is not opened alone.
-- The write path has never met a Mac: Apple's check is a hand-check.
+- One writer serves every volume of a container (mount_writable); a single volume is not opened alone.
+- The write path has never met a Mac: Apple's check has not run.
 <!-- /capabilities:apfs -->

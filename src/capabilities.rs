@@ -56,7 +56,7 @@ const APFS_WRITE: &[Cell] = &[
     Cell::new(F::CrashSafety, L::GeneratedImages)
         .proof("release:APFS")
         .note("every prefix of the write log"),
-    Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (Y5 A2, in the app's writer); a difference stops the job and names the file; on by default except NTFS on Windows"),
+    Cell::new(F::VerifyAfterWrite, L::Implemented).proof("test:a_copy_that_reads_back_wrong_stops_and_names_the_file").note("every file copied in is read back after the commit and compared with the source (done by Disk Atlas, not by this crate); a difference stops the job and names the file; on by default except NTFS on Windows"),
     Cell::new(F::RepairInWrite, L::NotSupported)
         .note("only what the native checker fixes without asking may be repaired, and apfsck only reports (Apple's fsck_apfs needs a Mac)"),
 ];
@@ -66,7 +66,7 @@ pub const CAPABILITIES: &[Capabilities] = &[
     Capabilities::new("apfs", "APFS", Kind::Filesystem, APFS_READ, APFS_WRITE)
         .crate_name("atlas-apfs")
         .limits(&[
-        "One writer serves every volume of a container (mount_apfs_writable); a single volume is not opened alone.",
-        "The write path has never met a Mac: Apple's check is a hand-check.",
+        "One writer serves every volume of a container (mount_writable); a single volume is not opened alone.",
+        "The write path has never met a Mac: Apple's check has not run.",
         ]),
 ];
