@@ -120,7 +120,7 @@ pub fn mount_writable(target: Arc<dyn BlockTarget>, _options: WriteOptions) -> R
 }
 
 /// What the writer would say about the container in `source` and each of its
-/// volumes, by reading only (the app's question before "Enable writing").
+/// volumes, by reading only (the question to ask before offering to write).
 ///
 /// Runs the same refusals as [`mount_writable`] over a target that fails every
 /// write, so nothing can reach the disk. A container refusal is the
@@ -233,7 +233,7 @@ impl ApfsWrite {
     }
 
     /// Commits when the transaction has been open for a second or holds 64
-    /// MiB of changes (design §2); the caller polls this while it works.
+    /// MiB of changes; the caller polls this while it works.
     pub fn commit_if_due(&self) -> Result<Option<u64>> {
         let mut w = self.lock();
         if w.commit_due() {
@@ -248,8 +248,8 @@ impl ApfsWrite {
         self.finish()
     }
 
-    /// [`Self::close`] for a writer that is shared (the app keeps one per
-    /// container behind an `Arc`): the volumes taken from it refuse further
+    /// [`Self::close`] for a writer that is shared (one per container, behind
+    /// an `Arc`): the volumes taken from it refuse further
     /// writes, and the open transaction is committed.
     pub fn finish(&self) -> Result<()> {
         self.shared.closed.store(true, Ordering::Release);

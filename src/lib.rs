@@ -3,7 +3,8 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! APFS, read-only (little-endian).
+//! An APFS reader and writer: containers, volumes, snapshots and sealed
+//! system volumes.
 //!
 //! [`mount`] opens the container in a source: the superblock of the newest
 //! valid checkpoint, the container object map and a shared node cache. Each
@@ -20,6 +21,10 @@
 //! [`VolumeState::Locked`](atlas_fs_core::fs::VolumeState::Locked) and opens
 //! with its password or personal recovery key. Volumes whose keys a Mac's
 //! Secure Enclave holds cannot be read.
+//!
+//! [`mount_writable`] opens a container for writing. Writing is experimental:
+//! no Mac has checked a volume this crate wrote. The guide below covers each
+//! topic.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -38,7 +43,7 @@
 //! # Ok(())
 //! # }
 //! ```
-
+#![doc = include_str!("../docs/guide.md")]
 #![forbid(unsafe_code)]
 // On-disk bytes are hostile. These lints make the usual ways of trusting
 // them (unchecked indexing, arithmetic and casts, panicking shortcuts) fail

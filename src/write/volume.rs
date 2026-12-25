@@ -194,7 +194,7 @@ impl FileSystem for VolumeWrite {
     fn lookup(&self, dir: NodeId, name: &str) -> Result<Option<NodeId>> {
         self.read(|fs| fs.lookup(dir, name))
     }
-    /// The folder, read a batch at a time with the writer held ([`Listing`]).
+    /// The folder, read a batch at a time with the writer held.
     fn read_dir(&self, dir: NodeId) -> Result<Box<dyn DirStream>> {
         let (held, fs) = self.pinned()?;
         let stream = fs.dir_after(dir.0, &[])?;
@@ -222,7 +222,7 @@ impl FileSystem for VolumeWrite {
         self.read(|fs| fs.allocation_map(buckets))
     }
     /// The stream reads on while the volume is written, and fails once one of its blocks is
-    /// used again ([`super::held`]).
+    /// used again.
     fn open(&self, node: NodeId, stream: Stream) -> Result<Arc<dyn BlockSource>> {
         let (mut w, fs) = self.pinned()?;
         let inner = fs.open(node, stream)?;

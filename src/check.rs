@@ -3,16 +3,16 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Our own checker (design `y3-apfs-write.md` §9.1): reads a container the
-//! way a second implementation would, from the disk alone, and reports
-//! everything it finds wrong.
+//! The crate's own checker: reads a container the way a second
+//! implementation would, from the disk alone, and reports everything it finds
+//! wrong.
 //!
-//! Covered here (unit A3): every checkpoint in the descriptor ring (maps,
-//! superblock, ephemeral objects), the container and volume object maps, the
-//! trees of every volume (node structure, key order, index keys, root counts),
-//! and the space: the chunk bitmaps against every block the newest checkpoint
-//! reaches. The file-system record checks (links, counts, hashes, extent
-//! references against file extents) come with the records, in unit A4.
+//! It covers every checkpoint in the descriptor ring (maps, superblock,
+//! ephemeral objects), the container and volume object maps, the trees of every
+//! volume (node structure, key order, index keys, root counts), the file-system
+//! records (links, counts, name hashes, extent references against file
+//! extents) and the space: the chunk bitmaps against every block the newest
+//! checkpoint reaches.
 //!
 //! The check reads; it never writes, and does not need the container to be
 //! writable.

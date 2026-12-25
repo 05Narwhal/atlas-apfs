@@ -3,8 +3,8 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! An APFS volume (design §3.6, §5): its superblock, the feature policy, and
-//! the `FileSystem` implementation over its file-system tree.
+//! An APFS volume: its superblock, the features it may use, and the
+//! [`FileSystem`] implementation over its file-system tree.
 
 use std::cmp::Ordering;
 use std::ops::{ControlFlow, Range};

@@ -11,7 +11,7 @@ APFS is the filesystem of modern Macs, iPhones and iPads. `atlas-apfs` mounts an
 - Container superblock from the **newest valid checkpoint**, container and volume **object maps**, and the space manager.
 - **Case-sensitive and case-insensitive** volumes, and **sealed** (system) volumes.
 - **Sparse and cloned extents**.
-- **Encrypted volumes** (software encryption, as Disk Utility makes on external disks): `VolumeState::Locked`, opened with the password or personal recovery key, with the password hint; volumes keyed by a Mac's Secure Enclave are reported as unreadable. Reading only.
+- **Encrypted volumes** (software encryption, as Disk Utility makes on external disks): `VolumeState::Locked`, opened with the password or personal recovery key, with the password hint; volumes keyed by a Mac's Secure Enclave are reported as unreadable. Written once unlocked.
 - **Snapshots**, opened as read-only views. A writable volume keeps them unchanged; none is created or deleted.
 - **Fusion Drives**: `mount_fusion(ssd, hdd)` reads the container over both devices (in either order), read only. Built and tested on images made from Apple's reference; no Mac made them, so a real Fusion Drive is a hand-check.
 - **decmpfs compressed files**, through `atlas-hfsplus`.
@@ -38,9 +38,13 @@ for volume in atlas_apfs::mount(source)? {
 
 `mount` opens the container (newest valid checkpoint, container object map, a shared node cache) and mounts each volume in it as a `Volume`. A `Volume` answers the `FileSystem` calls: folders, content, extended attributes, snapshots and compressed files.
 
+`mount_writable` opens a container for writing: folders, files, rename, remove, hard links, clones, symbolic links, extended attributes and sparse files, in checkpoints that are written beside the old ones. `check::check` reads a whole container and reports what is wrong with it. The [crate docs](https://disk-atlas.julianloy.com/docs) cover each topic with examples.
+
 ## Limits
 
-Encrypted volumes are not read; they are reported as unreadable rather than guessed at.
+- Volumes whose keys a Mac's Secure Enclave holds cannot be read.
+- Writing has never been checked on a Mac, and a Fusion container, a container that was not ejected cleanly and system, sealed and Time Machine volumes are never written.
+- Snapshots are read, never created or deleted.
 
 Builds on `atlas-hfsplus` for decmpfs decompression.
 
